@@ -32,6 +32,8 @@ set "VICTORY_PRELOAD_JOBS=16"
 set "ARGS=--res 1440 --dlss quality --fg-type auto --fps 155"
 set "ARGS=!ARGS! --set VICTORY_FULLSCREEN=1 --set VICTORY_REFLEX=boost --set VICTORY_TEARING=1 --set VICTORY_CARD_AWAKE=0"
 set "ARGS=!ARGS! --set VICTORY_PIPELINE_SAMPLER_TABLE=1"
+rem Fix glowing white sky reflections on indoor floors/glass/eyes (PR #818)
+set "ARGS=!ARGS! --set VICTORY_AMBIENT_REFLECT=1.5 --set VICTORY_AMBIENT_REFLECT_IN=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha"
 rem Kemerd fast-mode pipeline switches (tuned for 24-core CPU + 24 GB RTX 3090)
 set "ARGS=!ARGS! --set VICTORY_PIPELINE_WAIT_ONCE=1 --set VICTORY_PIPELINE_WAIT_BACKLOG=64 --set VICTORY_PIPELINE_SLOW_WORKERS=8"
 set "ARGS=!ARGS! --set VICTORY_TEXTURE_LOOK_ONCE=1 --set VICTORY_TEXTURE_READ_AHEAD=1 --set VICTORY_STAGING_NO_ZERO=1"
@@ -50,8 +52,8 @@ echo ============================================================
 echo   Binary : %VX%
 echo   Game   : %GAME_EXE%
 echo   Preset : 2560x1440 Borderless ^| Series X ^| DLSS Quality
-echo            FSR 3 Frame Gen Ready (2x max, toggle in F1)
-echo            Fast Mode + Reflex Boost + DXGI Tearing
+echo            FSR 3 / DLSS Frame Gen Ready (toggle in F1)
+echo            Fast Mode + Reflex Boost + DXGI Tearing + Indoor Reflect Fix
 echo ============================================================
 echo.
 
