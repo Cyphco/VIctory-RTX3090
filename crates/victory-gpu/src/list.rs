@@ -2472,12 +2472,13 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
 
-/// Methods only newer titles' lists have. 0x490: the enhanced barrier
-/// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// Methods only newer titles' lists have (`ID3D12GraphicsCommandList6`+):
+/// - slot 142 (`0x470`): `OMSetSampleMaskX(UINT64 QuadSampleMask)` (called from
+///   the title's state flush with its result unused; safe to ignore here).
+/// - slot 146 (`0x490`): the enhanced barrier `(group count, groups)`, with
+///   16-byte groups `(type, count, barriers)` and 40-byte buffer barriers
+///   (title+0x95e0 builds them).
+/// - slot 148 (`0x4a0`): `AllocateFromCommandAllocatorX` (`allocate_upload`).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, ignored_state as *const ()),
     (146, barrier_groups as *const ()),

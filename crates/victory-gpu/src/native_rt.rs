@@ -100,6 +100,7 @@ const IDLE_FRAMES: u64 = 300;
 /// at 56.
 const INSTANCE_SIZE: usize = 64;
 const INSTANCE_MASK_AT: usize = 48;
+const INSTANCE_FLAGS_AT: usize = 55;
 const INSTANCE_BLAS_AT: usize = 56;
 
 /// The host structures by title address, and the shared scratch buffer.
@@ -195,8 +196,17 @@ fn signature(flags: u32, geometries: &[Triangles]) -> u64 {
     h.finish() | 1
 }
 
-fn index_size(format: u32) -> u64 {
+/// Remaps Xbox typeless index formats (`R16_TYPELESS` -> `R16_UINT`, `R32_TYPELESS` -> `R32_UINT`).
+fn remap_index_format(format: u32) -> u32 {
     match format {
+        53 => 57, // R16_TYPELESS -> R16_UINT
+        39 => 42, // R32_TYPELESS -> R32_UINT
+        _ => format,
+    }
+}
+
+fn index_size(format: u32) -> u64 {
+    match remap_index_format(format) {
         57 => 2, // R16_UINT
         42 => 4, // R32_UINT
         _ => 0,
@@ -327,6 +337,8 @@ fn retarget_instances(raw: &mut [u8], mut host_va: impl FnMut(u64) -> u64) -> u6
             missing += 1;
             inst[INSTANCE_MASK_AT..INSTANCE_MASK_AT + 4].fill(0);
         }
+        // Strip Scarlett TAPU bits (0x40/0x80/0xC0) so only PC DXR flags 0..3 remain.
+        inst[INSTANCE_FLAGS_AT] &= 0x0f;
         inst[at..at + 8].copy_from_slice(&va.to_le_bytes());
     }
     missing
@@ -568,7 +580,7 @@ fn build_one(
                             IndexFormat: DXGI_FORMAT(if ib == 0 {
                                 0
                             } else {
-                                g.index_format as i32
+                                remap_index_format(g.index_format) as i32
                             }),
                             VertexFormat: DXGI_FORMAT(
                                 remap_vertex_format(g.vertex_format, g.stride) as i32,
@@ -1023,6 +1035,22 @@ mod tests {
             },
             false
         ));
+        assert!(geometry_ok(
+            &Triangles {
+                index_format: 53,
+                ..tri(0x200)
+            },
+            false
+        ));
+        assert_eq!(remap_index_format(53), 57);
+        assert!(geometry_ok(
+            &Triangles {
+                index_format: 39,
+                ..tri(0x200)
+            },
+            false
+        ));
+        assert_eq!(remap_index_format(39), 42);
     }
 
     #[test]
@@ -1042,6 +1070,8 @@ mod tests {
         for (i, inst) in raw.chunks_exact_mut(INSTANCE_SIZE).enumerate() {
             inst[INSTANCE_MASK_AT..INSTANCE_MASK_AT + 4]
                 .copy_from_slice(&0xff00_0007u32.to_le_bytes());
+            // Scarlett TAPU4 flag (0x40) alongside valid PC flags (0x07) at byte 55.
+            inst[INSTANCE_FLAGS_AT] = 0x47;
             inst[INSTANCE_BLAS_AT..].copy_from_slice(&(0x1000 * (i as u64 + 1)).to_le_bytes());
         }
         let missing = retarget_instances(&mut raw, |t| if t == 0x1000 { 0xdead_0000 } else { 0 });
@@ -1055,6 +1085,7 @@ mod tests {
             u32::from_le_bytes(raw[at..at + 4].try_into().unwrap())
         };
         assert_eq!((blas(0), mask(0)), (0xdead_0000, 0xff00_0007));
+        assert_eq!(raw[INSTANCE_FLAGS_AT], 0x07);
         assert_eq!((blas(1), mask(1)), (0, 0));
     }
 
