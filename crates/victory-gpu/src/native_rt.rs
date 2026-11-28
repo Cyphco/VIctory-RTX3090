@@ -199,6 +199,10 @@ pub fn build(list: *const Object, builds: &[Build]) {
         SAID.call_once(|| tracing::warn!("native bvh: the host device has no DXR (ID3D12Device5)"));
         return;
     }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(count = builds.len(), "native bvh: first build batch queued on host list");
+    });
     let builds = builds.to_vec();
     crate::list::external(
         list,

@@ -2060,6 +2060,12 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            if t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS)
+                && crate::native_rt::latest_tlas_va().is_none()
+            {
+                once!("a native RayQuery shader ran before any host TLAS was built: the draw is dropped until the first TLAS arrives");
+                return false;
+            }
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
