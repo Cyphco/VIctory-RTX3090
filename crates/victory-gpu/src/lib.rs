@@ -57,6 +57,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+pub mod native_rt;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod land;

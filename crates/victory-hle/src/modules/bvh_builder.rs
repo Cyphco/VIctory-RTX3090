@@ -155,11 +155,74 @@ const _: () = assert!(size_of::<BatchedDesc>() == 80);
 const _: () = assert!(size_of::<PostbuildDesc>() == 16);
 const _: () = assert!(size_of::<PrebuildInfo>() == 24);
 
-/// `VICTORY_RT_NATIVE=1`: the title's ray tracing with the builder's calls
-/// through here. Read once; the imports are bound before the title runs.
+/// `VICTORY_RT_NATIVE=1` (or `VICTORY_NATIVE_BVH=1` / `VICTORY_NATIVE_RAYS=1`):
+/// the title's ray tracing with the builder's calls through here. Read once;
+/// the imports are bound before the title runs.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_NATIVE_BVH").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_NATIVE_RAYS").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(windows)]
+unsafe fn parse_native_build(desc: &BuildDesc) -> Option<victory_gpu::native_rt::Build> {
+    use victory_gpu::native_rt::{Build, Triangles};
+    const GEOMETRY_SIZE: usize = 56;
+    let inputs = desc.inputs;
+    if inputs.kind == 0 {
+        return (inputs.layout == 0).then_some(Build::Top {
+            dest: desc.dest,
+            flags: inputs.flags,
+            count: inputs.count,
+            instances: inputs.descs,
+        });
+    }
+    let descs = inputs.descs as *const u8;
+    if descs.is_null() {
+        return None;
+    }
+    let n = inputs.count.min(4096) as usize;
+    let mut geometries = Vec::with_capacity(n);
+    for i in 0..n {
+        // SAFETY: the title's array (or array of pointers) of D3D12_RAYTRACING_GEOMETRY_DESC.
+        let g = unsafe {
+            if inputs.layout == 0 {
+                descs.add(i * GEOMETRY_SIZE)
+            } else {
+                descs.add(i * 8).cast::<u64>().read_unaligned() as *const u8
+            }
+        };
+        if g.is_null() {
+            return None;
+        }
+        // SAFETY: one 56-byte D3D12_RAYTRACING_GEOMETRY_DESC; triangles (type 0) only.
+        let kind = unsafe { g.cast::<u32>().read_unaligned() };
+        if kind != 0 {
+            return None;
+        }
+        // SAFETY: standard D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC field offsets.
+        unsafe {
+            geometries.push(Triangles {
+                opaque: g.add(4).cast::<u32>().read_unaligned() & 1 != 0,
+                transform: g.add(8).cast::<u64>().read_unaligned(),
+                index_format: g.add(16).cast::<u32>().read_unaligned(),
+                vertex_format: g.add(20).cast::<u32>().read_unaligned(),
+                index_count: g.add(24).cast::<u32>().read_unaligned(),
+                vertex_count: g.add(28).cast::<u32>().read_unaligned(),
+                index_buffer: g.add(32).cast::<u64>().read_unaligned(),
+                vertex_buffer: g.add(40).cast::<u64>().read_unaligned(),
+                stride: g.add(48).cast::<u64>().read_unaligned(),
+            });
+        }
+    }
+    Some(Build::Bottom {
+        dest: desc.dest,
+        flags: inputs.flags,
+        geometries,
+    })
 }
 
 /// `VICTORY_RT_TRACE=1`: the first calls of each kind are logged in full.
@@ -410,6 +473,19 @@ extern "system" fn build_batched(this: *mut c_void, list: *mut c_void, count: u3
         }
     }
     extents(this, descs.cast(), count);
+    #[cfg(windows)]
+    if victory_gpu::native_rt::on() && !descs.is_null() {
+        let batch = descs.cast::<BatchedDesc>();
+        let builds: Vec<_> = (0..count.min(BATCH_MOST) as usize)
+            .filter_map(|n| {
+                // SAFETY: `count` descriptions at `batch`.
+                let d = unsafe { batch.add(n).read_unaligned() };
+                // SAFETY: `d.build` holds the title's D3D12 build inputs.
+                unsafe { parse_native_build(&d.build) }
+            })
+            .collect();
+        victory_gpu::native_rt::build(list.cast_const().cast(), &builds);
+    }
     let started = Instant::now();
     // SAFETY: the title's own function, with the title's arguments.
     unsafe { std::mem::transmute::<*const (), Build>(f)(this, list, count, descs) };
@@ -556,6 +632,18 @@ extern "system" fn rehydrate_batched(
             dwords(peek(descs.cast(), shown * size_of::<BuildDesc>())),
             dwords(peek(more.cast(), shown * 8))
         );
+    }
+    #[cfg(windows)]
+    if victory_gpu::native_rt::on() && !descs.is_null() {
+        let builds: Vec<_> = (0..count.min(BATCH_MOST) as usize)
+            .filter_map(|n| {
+                // SAFETY: `count` descriptions at `descs`.
+                let d = unsafe { descs.add(n).read_unaligned() };
+                // SAFETY: `d` holds the title's D3D12 build inputs.
+                unsafe { parse_native_build(&d) }
+            })
+            .collect();
+        victory_gpu::native_rt::build(list.cast_const().cast(), &builds);
     }
     let started = Instant::now();
     // SAFETY: the title's own function, with the title's arguments.

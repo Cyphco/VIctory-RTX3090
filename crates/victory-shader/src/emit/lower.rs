@@ -25,6 +25,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// Native host DXR 1.1 traversal-loop replacement (`VICTORY_NATIVE_RAYS=1`).
+#[path = "traverse.rs"]
+pub(super) mod traverse;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -495,6 +499,12 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Stage 5 native DXR 1.1 `RayQuery` traversal-loop replacement plan.
+    traverse: traverse::TraversePlan,
+    /// Synthesized `(value, rq_done_block)` for phis at a replaced region's join block.
+    traverse_join_vals: HashMap<Value, (V, usize)>,
+    /// `rq_done` DXIL block emitted for each replaced region, keyed by its `header` IR block.
+    traverse_done: HashMap<usize, usize>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -2303,6 +2313,9 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            traverse: traverse::TraversePlan::analyze(p, x.st, x.res, &x.native.code),
+            traverse_join_vals: HashMap::new(),
+            traverse_done: HashMap::new(),
         }
     }
 
@@ -2943,6 +2956,9 @@ impl<'a> Lower<'a> {
             self.rpo[b] = n;
         }
         for (n, &b) in order.iter().enumerate() {
+            if self.traverse.is_skipped(b) {
+                continue;
+            }
             self.block[b] = Some(if n == 0 {
                 self.s.entry
             } else {
@@ -2951,6 +2967,9 @@ impl<'a> Lower<'a> {
         }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
+            if self.traverse.is_skipped(b) || self.traverse.by_header.contains_key(&b) {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -2969,8 +2988,16 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
+            if self.traverse.is_skipped(b) {
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            if let Some(region) = self.traverse.by_header.get(&b).cloned() {
+                self.emit_traverse(&region)
+                    .map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                continue;
+            }
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -14320,10 +14347,25 @@ impl<'a> Lower<'a> {
                 .phi_masks
                 .get(&phi.value)
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
+            let join_hdr = self.traverse.join_to_header.get(&b).copied();
+            let mut seen_region = false;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let qb = if let Some(hdr) = join_hdr
+                    && self.traverse.block_to_header.get(&q) == Some(&hdr)
+                {
+                    if seen_region {
+                        continue;
+                    }
+                    seen_region = true;
+                    let Some(&done) = self.traverse_done.get(&hdr) else {
+                        continue;
+                    };
+                    done
+                } else {
+                    let Some(qb) = self.tail[q] else { continue };
+                    self.edges.get(&(q, b)).copied().unwrap_or(qb)
+                };
                 // What a join brings is not itself a root: it is seen where the join is read.
                 let x = match self.boolean_in(args[n], qb) {
                     Ok(x) => x,
@@ -14379,10 +14421,29 @@ impl<'a> Lower<'a> {
                     .args
                     .iter()
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+            let join_hdr = self.traverse.join_to_header.get(&b).copied();
+            let mut seen_region = false;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let qb = if let Some(hdr) = join_hdr
+                    && self.traverse.block_to_header.get(&q) == Some(&hdr)
+                {
+                    if seen_region {
+                        continue;
+                    }
+                    seen_region = true;
+                    if let Some(&(synth_v, rq_done)) = self.traverse_join_vals.get(&phi.value) {
+                        incoming.push((synth_v, rq_done));
+                        continue;
+                    }
+                    let Some(&done) = self.traverse_done.get(&hdr) else {
+                        continue;
+                    };
+                    done
+                } else {
+                    let Some(qb) = self.tail[q] else { continue };
+                    self.edges.get(&(q, b)).copied().unwrap_or(qb)
+                };
                 let arg = phi.args[n];
                 if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
                     let _ = self.lazy_barycentric(arg);

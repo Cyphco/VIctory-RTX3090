@@ -2118,6 +2118,20 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == victory_shader::emit::SLOT_TLAS {
+                        // Ours: the most recently built native DXR 1.1 host TLAS.
+                        if let Some(va) = crate::native_rt::latest_tlas_va() {
+                            // SAFETY: an open list; live host TLAS GPU VA.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, va);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, va);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
