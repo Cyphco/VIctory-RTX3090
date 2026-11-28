@@ -2067,7 +2067,13 @@ impl State {
                 || t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS_NEAR);
             let rt = if compute && uses_tlas {
                 let alpha = p.name.contains("Alpha") || p.name.contains("alpha");
-                crate::rt_bind::dispatch(self.pipeline as This, alpha, |slot| {
+                let layer = t
+                    .host
+                    .user_data
+                    .iter()
+                    .find(|u| u.root == RootType::Constants && u.dword == 0)
+                    .map(|u| self.user_value(true, u.slot, RootType::Constants, 0));
+                crate::rt_bind::dispatch(self.pipeline as This, alpha, layer, |slot| {
                     match self.roots_ref(true).get(usize::from(slot)) {
                         Some(&Root::Table(table)) => Some(table),
                         _ => None,

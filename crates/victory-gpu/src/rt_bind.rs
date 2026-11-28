@@ -85,9 +85,21 @@ enum Found {
     NoView,
 }
 
+/// Surface layer root constant used by `CS_RaytraceVBuffer*` for water.
+const GLASS_WATER_LAYER: u32 = 2;
+
+/// Whether native `glass_patch` RayQuery runs on the water layer
+/// (`VICTORY_NATIVE_GLASS_WATER=1`, off by default).
+fn glass_water_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_GLASS_WATER").is_some_and(|v| v == "1"))
+}
+
 /// Counts since the last summary: [glass `t355`, glass `t354`, other
 /// VBuffer, other traces, shadow traces] × [host, no host, no view].
 static COUNTS: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
+/// Glass dispatches on the water layer left on the title's miss path.
+static GLASS_WATER_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Per-wave shadow variant dispatches since the last summary, by how many of
 /// their two candidates have a host top level: [none, one, both].
 static VARIANTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -168,6 +180,7 @@ fn classify(address: Option<u64>, host: impl Fn(u64) -> Option<u64>) -> Found {
 pub(crate) fn dispatch(
     this: This,
     alpha: bool,
+    layer: Option<u32>,
     table: impl Fn(u8) -> Option<u64>,
 ) -> Option<Bound> {
     if !on() {
@@ -175,6 +188,11 @@ pub(crate) fn dispatch(
     }
     use crate::pipeline::Walks;
     let (kind, views) = crate::pipeline::ray_views(this)?;
+    if kind == Walks::Glass && layer == Some(GLASS_WATER_LAYER) && !glass_water_on() {
+        GLASS_WATER_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        summary();
+        return None;
+    }
     let glass = kind == Walks::Glass;
     let view = |slot: u8, dword: u32| crate::descriptor::view(table(slot)? + u64::from(dword) * 4);
     let mut matched = [0u64; 2];
@@ -264,6 +282,7 @@ fn summary() {
         shadow_variant_none = VARIANTS[0].swap(0, Ordering::Relaxed),
         shadow_variant_one = VARIANTS[1].swap(0, Ordering::Relaxed),
         shadow_variant_both = VARIANTS[2].swap(0, Ordering::Relaxed),
+        glass_water_skipped = GLASS_WATER_SKIPPED.swap(0, Ordering::Relaxed),
         tops_kept = crate::native_rt::tops_kept(),
         "native rt bind: trace dispatches in the last 5 s (host: a host top level is there; fallback: the title's program)"
     );
@@ -354,6 +373,8 @@ mod tests {
     #[test]
     fn off_by_default() {
         assert!(!on());
+        assert!(!glass_water_on());
+        assert_eq!(GLASS_WATER_LAYER, 2);
     }
 
     #[test]
