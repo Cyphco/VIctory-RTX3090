@@ -3918,6 +3918,8 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
+            // A resolve of no groups writes nothing: a hold would rewrite what the image held before.
+            && !(role == crate::ambient::Role::Reflect && (x == 0 || y == 0 || z == 0))
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -3929,7 +3931,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3997,6 +3999,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Reflect => REFLECTIONS[0],
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -4057,6 +4060,15 @@ impl State {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
                 })
             }),
+            // The first of the places that holds a 2D image of the format
+            // (R32_UINT holding R9G9B9E5), else the first such in the tables.
+            Role::Reflect => {
+                let fits = |d: &D3D12_RESOURCE_DESC| d.Format.0 == 42 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                REFLECTIONS
+                    .iter()
+                    .find_map(|&at| entry(ResourceType::Uav, at).filter(|(d, _)| fits(d)))
+                    .or_else(|| scan(ResourceType::Uav, &fits))
+            }
             _ => entry(ResourceType::Uav, at),
         };
         let usual_depth = |at: (u8, u32)| {
@@ -4154,7 +4166,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Reflect => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4193,7 +4205,7 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -5834,7 +5846,12 @@ impl State {
         // the run before: the tables noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Reflect)) =
+                p.stages.first().and_then(|s| s.shader.ambient)
+            // The reflections' resolve not after a count buffer: a count of 0
+            // runs no resolve, and the hold would rewrite the image's earlier
+            // contents (Vice-Tay fa90adf).
+            && (role == crate::ambient::Role::Miss || counter.is_none())
             && crate::ambient::on()
         {
             unsettle_indirect(list);
