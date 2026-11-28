@@ -1,6 +1,6 @@
 @echo off
 rem ============================================================================
-rem  VIctory-NVIDIA-Combined — Tuned for Intel Core Ultra 7 270K Plus + RTX 3090
+rem  VIctory-NVIDIA-Combined - Tuned for Intel Core Ultra 7 270K Plus + RTX 3090
 rem  Hardware: 24-core Intel Hybrid (x86-64-v3) | 48 GB RAM | RTX 3090 24 GB
 rem            2560x1440 @ 155 Hz | Windows 11 Pro
 rem ============================================================================
