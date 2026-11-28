@@ -27,6 +27,13 @@ pub const SLOT_STRIDES: u8 = 255;
 /// The root SRV `t<SLOT_TLAS>` in [`ROOT_CBV_SPACE`] of a shader that traces
 /// rays natively with DXR 1.1 `RayQuery` against the host's live TLAS.
 pub const SLOT_TLAS: u8 = 251;
+/// The second host ray-tracing acceleration structure (`t<SLOT_TLAS_NEAR>` in [`ROOT_CBV_SPACE`])
+/// for shaders that walk two top levels (glass and distant shadow splices).
+pub const SLOT_TLAS_NEAR: u8 = 250;
+/// Per-slot view title addresses (`u64` low/high pairs) for heap-indexed buffer/structure reads.
+pub const SLOT_VIEW_ADDRESSES: u8 = 248;
+/// Entries in [`SLOT_VIEW_ADDRESSES`] (pairs of dwords).
+pub const VIEW_ADDRESSES_COUNT: u32 = 1 << 21;
 /// The same table of strides and format kinds as [`SLOT_STRIDES`], bound for
 /// shaders that only inspect views from descriptor tables (`RootType::Table`).
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
@@ -102,6 +109,23 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code: 1 when the dispatch bound the host top levels for spliced traces, else 0.
+pub const USER_GLASS_NATIVE: u32 = 0x107;
+/// `RootType::Other` code: title address >> 8 of the first host candidate for per-wave shadow traces.
+pub const USER_SHADOW_BASE_FIRST: u32 = 0x108;
+/// `RootType::Other` code: title address >> 8 of the second host candidate for per-wave shadow traces.
+pub const USER_SHADOW_BASE_SECOND: u32 = 0x109;
+
+/// Committed hit fields read from an inline DXR 1.1 `RayQuery`, by DXIL opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Committed {
+    InstanceIndex = 207,
+    InstanceId = 208,
+    GeometryIndex = 209,
+    PrimitiveIndex = 210,
+    Contribution = 215,
+}
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -404,13 +428,15 @@ impl Shader {
         h
     }
 
-    /// The handle of the host DXR 1.1 ray-tracing acceleration structure ([`SLOT_TLAS`]).
+    /// The handle of the host DXR 1.1 ray-tracing acceleration structure at root SRV `slot`
+    /// ([`SLOT_TLAS`] or [`SLOT_TLAS_NEAR`]).
     #[allow(dead_code)]
-    pub fn tlas_handle(&mut self) -> V {
-        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == SLOT_TLAS) {
+    pub fn tlas_handle(&mut self, slot: u8) -> V {
+        debug_assert!(slot == SLOT_TLAS || slot == SLOT_TLAS_NEAR);
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
             return h;
         }
-        let r = self.m.i32(u32::from(SLOT_TLAS));
+        let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
@@ -426,7 +452,7 @@ impl Shader {
         // Resource kind 16: RTAccelerationStructure.
         let h = self.annotate(block, h, 16, 0);
         self.flags |= flags::RAYTRACING_1_1;
-        self.root_srvs.push((SLOT_TLAS, h));
+        self.root_srvs.push((slot, h));
         h
     }
 
@@ -437,13 +463,14 @@ impl Shader {
         self.op(block, "allocateRayQuery", Attr::NoUnwind, self.t.i32, 178, &[f])
     }
 
-    /// `RayQuery_TraceRayInline` (DXIL op 179): starts `rq` against [`SLOT_TLAS`].
+    /// `RayQuery_TraceRayInline` (DXIL op 179): starts `rq` against `slot` ([`SLOT_TLAS`] or [`SLOT_TLAS_NEAR`]).
     #[allow(clippy::too_many_arguments)]
     #[allow(dead_code)]
     pub fn trace_ray_inline(
         &mut self,
         block: usize,
         rq: V,
+        slot: u8,
         flags: V,
         mask: V,
         origin: [V; 3],
@@ -451,7 +478,7 @@ impl Shader {
         dir: [V; 3],
         tmax: V,
     ) {
-        let h = self.tlas_handle();
+        let h = self.tlas_handle(slot);
         let args = [
             rq, h, flags, mask, origin[0], origin[1], origin[2], tmin, dir[0], dir[1], dir[2], tmax,
         ];
@@ -525,12 +552,31 @@ impl Shader {
     /// `RayQuery_CommittedTriangleBarycentrics` (op 194): returns `[u, v]` (`f32`).
     #[allow(dead_code)]
     pub fn ray_query_committed_barycentrics(&mut self, block: usize, rq: V) -> [V; 2] {
-        let f32t = self.t.f32;
-        let c0 = self.m.i8(0);
-        let c1 = self.m.i8(1);
-        let u = self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, c0]);
-        let v = self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, c1]);
+        let u = self.ray_query_committed_barycentric(block, rq, 0);
+        let v = self.ray_query_committed_barycentric(block, rq, 1);
         [u, v]
+    }
+
+    /// `RayQuery_CommittedTriangleBarycentrics` (op 194): component 0 (`u`) or 1 (`v`).
+    #[allow(dead_code)]
+    pub fn ray_query_committed_barycentric(&mut self, block: usize, rq: V, component: u8) -> V {
+        let f32t = self.t.f32;
+        let c = self.m.i8(component);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, c])
+    }
+
+    /// Reads one of [`Committed`]'s committed hit indices from `rq`.
+    #[allow(dead_code)]
+    pub fn ray_query_committed(&mut self, block: usize, rq: V, what: Committed) -> V {
+        let i32t = self.t.i32;
+        self.op(
+            block,
+            "rayQuery_StateScalar.i32",
+            Attr::ReadOnly,
+            i32t,
+            what as u32,
+            &[rq],
+        )
     }
 
     /// `RayQuery_CommittedObjectToWorld3x4` (op 188): element `(row, col)` (`row` in `0..3`, `col` in `0..4`).
@@ -813,7 +859,8 @@ impl Shader {
                 let rtas = self.m.undef(rtas);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    let (var, shape) = if slot == SLOT_TLAS { (rtas, 16) } else { (u, 11) };
+                    let is_tlas = slot == SLOT_TLAS || slot == SLOT_TLAS_NEAR;
+                    let (var, shape) = if is_tlas { (rtas, 16) } else { (u, 11) };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(var)),
@@ -823,7 +870,7 @@ impl Shader {
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        if slot == SLOT_TLAS {
+                        if is_tlas {
                             let tag = i32c(&mut self, 0);
                             let u32k = i32c(&mut self, 5);
                             Some(self.m.md_node(vec![Some(tag), Some(u32k)]))
@@ -1193,7 +1240,7 @@ pub fn ray_query_smoke_dxil() -> Vec<u8> {
     let zero = s.m.f32(0.0f32.to_bits());
     let one = s.m.f32(1.0f32.to_bits());
     let far = s.m.f32(1000.0f32.to_bits());
-    s.trace_ray_inline(b, rq, flags, mask, [zero, zero, zero], zero, [zero, zero, one], far);
+    s.trace_ray_inline(b, rq, SLOT_TLAS, flags, mask, [zero, zero, zero], zero, [zero, zero, one], far);
     let (lp, done) = (s.m.new_block(), s.m.new_block());
     s.m.terminate(b, super::bitcode::Term::Br(lp));
     let more = s.ray_query_proceed(lp, rq);

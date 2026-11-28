@@ -88,10 +88,14 @@ mod cube_lod_tests;
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod filter3d_tests;
-#[cfg(all(test, windows))]
-mod intersect_tests;
+mod glass_patch;
+pub(crate) mod glass_splice;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+#[cfg(all(test, windows))]
+mod host_tlas;
+#[cfg(all(test, windows))]
+mod intersect_tests;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -99,6 +103,8 @@ mod permlane_tests;
 mod rect;
 mod sampler;
 mod shader;
+mod shadow_patch;
+pub(crate) mod shadow_splice;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -119,14 +125,24 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_program};
+pub use glass_splice::{GLASS_TRACE, native_glass};
+pub use lower::heap_address::on as heap_view_address;
+pub use lower::host_settings;
+pub use lower::mask_elsewhere::on as mask_elsewhere;
+pub use lower::{set_host_max_wave, set_host_rdna, with_program};
 pub use rect::rect_list_gs;
+pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, ray_query_smoke_dxil, set_raw_views, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS, SLOT_TLAS_NEAR,
+    SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_GLASS_NATIVE,
+    USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_SHADOW_BASE_FIRST, USER_SHADOW_BASE_SECOND,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES_COUNT, VIEW_INTEGER, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, raw_views, ray_query_smoke_dxil, set_raw_views, set_view_heap_limit,
+    view_heap_limit,
 };
+pub use shadow_patch::{ShadowBinding, shadow_binding};
+pub use shadow_splice::native_shadow;
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -494,6 +510,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Applies the enabled glass/shadow native splices (`VICTORY_NATIVE_GLASS` /
+/// `VICTORY_NATIVE_SHADOW`) to `native` for container `digest`.
+pub fn splice_native(digest: &[u8; 16], native: &mut NativeProgram) {
+    if glass_splice::native_glass() {
+        glass_patch::rewrite(digest, native);
+    }
+    if shadow_splice::native_shadow() {
+        shadow_patch::rewrite(digest, native);
+    }
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -511,6 +538,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    splice_native(&c.digest, &mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

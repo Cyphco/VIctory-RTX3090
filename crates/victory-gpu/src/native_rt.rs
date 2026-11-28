@@ -24,12 +24,18 @@ use windows::core::Interface;
 
 use crate::object::Object;
 
-/// Whether host DXR acceleration structures are built (`VICTORY_NATIVE_BVH=1` or `VICTORY_NATIVE_RAYS=1`).
+mod batch;
+mod refit;
+
+/// Whether host DXR acceleration structures are built (`VICTORY_NATIVE_BVH=1`,
+/// `VICTORY_NATIVE_RAYS=1`, `VICTORY_NATIVE_GLASS=1`, or `VICTORY_NATIVE_SHADOW=1`).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_NATIVE_BVH").is_some_and(|v| v == "1")
             || std::env::var_os("VICTORY_NATIVE_RAYS").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_NATIVE_GLASS").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_NATIVE_SHADOW").is_some_and(|v| v == "1")
     })
 }
 
@@ -52,11 +58,15 @@ pub struct Triangles {
 pub enum Build {
     Bottom {
         dest: u64,
+        /// An update's source (0: none named).
+        source: u64,
         flags: u32,
         geometries: Vec<Triangles>,
     },
     Top {
         dest: u64,
+        /// An update's source (0: none named).
+        source: u64,
         flags: u32,
         count: u32,
         instances: u64,
@@ -71,11 +81,26 @@ struct Structure {
     sig: u64,
     /// The last frame it was built or named by a top level.
     used: u64,
+    /// A top level whose build was recorded into this buffer: what
+    /// [`top_level`] hands to rays (a buffer made but not built is not).
+    top_built: bool,
+    /// A build or refit was recorded into it, with `ALLOW_UPDATE`
+    /// (`updatable`) and of this shape ([`refit`]).
+    built: bool,
+    updatable: bool,
+    shape: u64,
 }
 
 /// Structures neither built nor named by a top level for this many frames
 /// are let go (the title has reused or freed their memory).
 const IDLE_FRAMES: u64 = 300;
+
+/// `D3D12_RAYTRACING_INSTANCE_DESC`: 64 bytes, the instance id (low 24
+/// bits) and mask (high 8) in the dword at 48, the bottom level's address
+/// at 56.
+const INSTANCE_SIZE: usize = 64;
+const INSTANCE_MASK_AT: usize = 48;
+const INSTANCE_BLAS_AT: usize = 56;
 
 /// The host structures by title address, and the shared scratch buffer.
 struct Store {
@@ -90,24 +115,60 @@ static STORE: Mutex<Option<Store>> = Mutex::new(None);
 static BUILT_BOTTOM: AtomicU64 = AtomicU64::new(0);
 static BUILT_TOP: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static SKIP_GEOM: AtomicU64 = AtomicU64::new(0);
+static SKIP_HOST_ADDR: AtomicU64 = AtomicU64::new(0);
+static SKIP_TOP_READ: AtomicU64 = AtomicU64::new(0);
+static SKIP_PREBUILD: AtomicU64 = AtomicU64::new(0);
+static SKIP_COPY: AtomicU64 = AtomicU64::new(0);
 static MISSING_BLAS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static REUSED: AtomicU64 = AtomicU64::new(0);
 static FREED: AtomicU64 = AtomicU64::new(0);
+static ALIASED: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+static UPDATES_ASKED: AtomicU64 = AtomicU64::new(0);
+static REFIT: AtomicU64 = AtomicU64::new(0);
+static REFIT_REFUSED: AtomicU64 = AtomicU64::new(0);
+static BARRIERS: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_VA: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_DEST: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// GPU virtual address of the primary (largest non-empty) host DXR 1.1 TLAS
-/// for binding to `victory_shader::emit::SLOT_TLAS` at `t252`, space 1.
-///
-/// The title builds multiple TLASes per frame (main world + smaller partial/LOD
-/// structures); pinning to the largest non-empty TLAS prevents tiny secondary
-/// TLASes from hijacking `SLOT_TLAS` and flickering shadows on/off.
+/// for generic `traverse.rs` fallback binding to `SLOT_TLAS`.
 pub(crate) fn latest_tlas_va() -> Option<u64> {
     let va = LATEST_TLAS_VA.load(Ordering::Acquire);
     (va != 0).then_some(va)
+}
+
+/// The host GPU address of the top level built for title address
+/// `address`, if one was built and is kept (`crate::rt_bind`). Asking keeps
+/// it from being let go.
+pub(crate) fn top_level(address: u64) -> Option<u64> {
+    if !on() {
+        return None;
+    }
+    let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = store.as_mut()?.by_title.get_mut(&address)?;
+    if !st.top_built {
+        return None;
+    }
+    st.used = crate::frame::current();
+    // SAFETY: a live buffer.
+    Some(unsafe { st.buffer.GetGPUVirtualAddress() })
+}
+
+/// How many top levels are kept, for `crate::rt_bind`'s summary.
+pub(crate) fn tops_kept() -> usize {
+    STORE
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.as_ref()
+                .map(|s| s.by_title.values().filter(|st| st.top_built).count())
+        })
+        .unwrap_or(0)
 }
 
 /// What a bottom level is built from: its flags and each geometry's
@@ -154,9 +215,9 @@ fn vertex_format_ok(format: u32, tier_1_1: bool) -> bool {
 /// Whether a triangle geometry is valid for host DXR (prevents device hang/removal).
 fn geometry_ok(g: &Triangles, tier_1_1: bool) -> bool {
     let indices_ok = if g.index_buffer == 0 {
-        g.vertex_count > 0 && g.vertex_count % 3 == 0
+        g.vertex_count % 3 == 0
     } else {
-        index_size(g.index_format) != 0 && g.index_count > 0 && g.index_count % 3 == 0
+        index_size(g.index_format) != 0 && g.index_count % 3 == 0
     };
     indices_ok
         && vertex_format_ok(g.vertex_format, tier_1_1)
@@ -166,32 +227,19 @@ fn geometry_ok(g: &Triangles, tier_1_1: bool) -> bool {
         && g.index_count <= (1 << 25)
 }
 
-fn tier(device: &ID3D12Device) -> i32 {
-    static TIER: OnceLock<i32> = OnceLock::new();
-    *TIER.get_or_init(|| {
-        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-        // SAFETY: plain D3D12 feature query.
-        let asked = unsafe {
-            device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS5,
-                (&raw mut o).cast(),
-                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() as u32,
-            )
-        };
-        let t = if asked.is_ok() { o.RaytracingTier.0 } else { 0 };
-        tracing::info!(tier = t, "native bvh: host ray-tracing tier");
-        t
-    })
+fn copy_keeps_rays(mode: u32) -> bool {
+    mode <= 1
 }
 
 /// Aliases a cloned or compacted structure (`dest` -> host buffer of `source`).
 pub fn copy(dest: u64, source: u64, mode: u32) {
-    if !on() || mode > 1 || dest == source {
+    if !on() || !copy_keeps_rays(mode) || dest == source {
         return;
     }
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = store.as_mut() else { return };
     let Some(src) = store.by_title.get(&source) else {
+        SKIP_COPY.fetch_add(1, Ordering::Relaxed);
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     };
@@ -200,8 +248,13 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         size: 0,
         sig: src.sig,
         used: crate::frame::current(),
+        top_built: src.top_built,
+        built: src.built,
+        updatable: src.updatable,
+        shape: src.shape,
     };
     store.by_title.insert(dest, alias);
+    ALIASED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A host GPU address for the title address `address` with `len` bytes
@@ -253,9 +306,47 @@ fn buffer(
     out
 }
 
-/// The title's flags without an update (we build each time from scratch).
-fn flags(title: u32) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((title & 0x1f) as i32)
+fn retarget_instances(raw: &mut [u8], mut host_va: impl FnMut(u64) -> u64) -> u64 {
+    let mut missing = 0;
+    for inst in raw.chunks_exact_mut(INSTANCE_SIZE) {
+        let at = INSTANCE_BLAS_AT;
+        let title = u64::from_le_bytes(inst[at..at + 8].try_into().unwrap_or_default());
+        let va = host_va(title);
+        if va == 0 {
+            missing += 1;
+            inst[INSTANCE_MASK_AT..INSTANCE_MASK_AT + 4].fill(0);
+        }
+        inst[at..at + 8].copy_from_slice(&va.to_le_bytes());
+    }
+    missing
+}
+
+fn tier(device: &ID3D12Device) -> i32 {
+    static TIER: OnceLock<i32> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: plain D3D12 feature query.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() as u32,
+            )
+        };
+        let t = if asked.is_ok() { o.RaytracingTier.0 } else { 0 };
+        tracing::info!(tier = t, "native bvh: host ray-tracing tier");
+        t
+    })
+}
+
+/// The title's flags without an update (built from scratch), or with one
+/// for a host refit ([`refit::host_flags`]).
+fn flags(title: u32, refit: bool) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(refit::host_flags(title, refit) as i32)
+}
+
+fn sub_bytes(size: u64) {
+    BYTES.fetch_sub(size.min(BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
 }
 
 /// Builds `builds` into the host list behind the title list `list` (works with
@@ -272,11 +363,18 @@ pub fn build(list: *const Object, builds: &[Build]) {
         SAID.call_once(|| tracing::warn!("native bvh: the host device has no DXR (ID3D12Device5)"));
         return;
     }
+    let host_tier = tier(&host_gpu.device);
+    if host_tier < 10 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("native bvh: the host device has no ray tracing"));
+        return;
+    }
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
         tracing::info!(count = builds.len(), "native bvh: first build batch queued on host list");
     });
     let builds = builds.to_vec();
+    let tier_1_1 = host_tier >= 11;
     crate::list::external(
         list,
         Box::new(move |host| {
@@ -302,17 +400,28 @@ pub fn build(list: *const Object, builds: &[Build]) {
                 store.by_title.retain(|_, st| {
                     let keep = frame.saturating_sub(st.used) < IDLE_FRAMES;
                     if !keep {
-                        BYTES.fetch_sub(
-                            st.size.min(BYTES.load(Ordering::Relaxed)),
-                            Ordering::Relaxed,
-                        );
+                        host.keep(&st.buffer);
+                        sub_bytes(st.size);
                         FREED.fetch_add(1, Ordering::Relaxed);
                     }
                     keep
                 });
             }
+            let mut batch = batch::on().then(batch::Batch::default);
             for b in &builds {
-                build_one(device, &device5, &l4, host, store, b);
+                build_one(
+                    device,
+                    &device5,
+                    &l4,
+                    host,
+                    store,
+                    b,
+                    tier_1_1,
+                    batch.as_mut(),
+                );
+            }
+            if batch.as_ref().is_some_and(batch::Batch::pending) {
+                barrier_all(&l4);
             }
             let kept = store.by_title.len();
             drop(store_guard);
@@ -322,6 +431,7 @@ pub fn build(list: *const Object, builds: &[Build]) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_one(
     device: &ID3D12Device,
     device5: &ID3D12Device5,
@@ -329,21 +439,53 @@ fn build_one(
     host: &crate::host::HostList,
     store: &mut Store,
     b: &Build,
+    tier_1_1: bool,
+    mut batch: Option<&mut batch::Batch>,
 ) {
     let frame = crate::frame::current();
+    let (title_flags, source_title, shape) = match b {
+        Build::Bottom {
+            dest,
+            source,
+            flags: f,
+            geometries,
+        } => (
+            *f,
+            if *source == 0 { *dest } else { *source },
+            refit::bottom_shape(*f, geometries),
+        ),
+        Build::Top {
+            dest,
+            source,
+            flags: f,
+            count,
+            ..
+        } => (
+            *f,
+            if *source == 0 { *dest } else { *source },
+            refit::top_shape(*f, *count),
+        ),
+    };
+    let update = refit::asked(title_flags);
+    if update {
+        UPDATES_ASKED.fetch_add(1, Ordering::Relaxed);
+    }
+    let refit = update && refit::on() && refit_planned(store, b, source_title, shape);
     // A bottom level built from the same inputs, not one that moves: kept.
     let mut sig = 0;
     if let Build::Bottom {
         dest,
         flags: f,
         geometries,
+        ..
     } = b
     {
         sig = signature(*f, geometries);
-        let moves = f & 1 != 0; // ALLOW_UPDATE: its vertices change
+        let moves = f & refit::ALLOW_UPDATE != 0;
         if let Some(st) = store.by_title.get_mut(dest)
             && st.sig == sig
             && !moves
+            && !(update && refit::on())
         {
             st.used = frame;
             REUSED.fetch_add(1, Ordering::Relaxed);
@@ -353,22 +495,20 @@ fn build_one(
     // The inputs, with host addresses.
     let mut geometry = Vec::new();
     let mut instance_upload: Option<ID3D12Resource> = None;
-    let tier_1_1 = tier(device) >= 11;
     let (dest, inputs) = match b {
         Build::Bottom {
             dest,
             flags: f,
             geometries,
+            ..
         } => {
-            if geometries.is_empty() {
+            if geometries.is_empty() || !geometries.iter().all(|g| geometry_ok(g, tier_1_1)) {
+                REFUSED.fetch_add(1, Ordering::Relaxed);
+                SKIP_GEOM.fetch_add(1, Ordering::Relaxed);
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             for g in geometries {
-                if !geometry_ok(g, tier_1_1) {
-                    SKIPPED.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
                 let ib_len = u64::from(g.index_count) * index_size(g.index_format);
                 let vb_len = u64::from(g.vertex_count) * g.stride;
                 let (Some(ib), Some(vb), Some(tr)) = (
@@ -380,6 +520,7 @@ fn build_one(
                     host_address(host, g.vertex_buffer, vb_len),
                     host_address(host, g.transform, 48),
                 ) else {
+                    SKIP_HOST_ADDR.fetch_add(1, Ordering::Relaxed);
                     SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
@@ -414,7 +555,7 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: flags(*f),
+                    Flags: flags(*f, refit),
                     NumDescs: geometry.len() as u32,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -428,34 +569,31 @@ fn build_one(
             flags: f,
             count,
             instances,
+            ..
         } => {
             // The instances from title memory, each bottom level replaced by ours.
             let n = *count as usize;
             if n > 262_144 {
+                SKIP_TOP_READ.fetch_add(1, Ordering::Relaxed);
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let mut raw = vec![0u8; n * 64];
+            let mut raw = vec![0u8; n * INSTANCE_SIZE];
             if n > 0 && !crate::host::read_into(*instances as *const u8, &mut raw) {
+                SKIP_TOP_READ.fetch_add(1, Ordering::Relaxed);
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            for i in 0..n {
-                let at = i * 64 + 56;
-                let title = u64::from_le_bytes(raw[at..at + 8].try_into().unwrap_or_default());
-                let host_va = store.by_title.get_mut(&title).map_or(0, |s| {
+            let missing = retarget_instances(&mut raw, |title| {
+                store.by_title.get_mut(&title).map_or(0, |s| {
                     s.used = frame;
                     // SAFETY: a live buffer.
                     unsafe { s.buffer.GetGPUVirtualAddress() }
-                });
-                if host_va == 0 {
-                    MISSING_BLAS.fetch_add(1, Ordering::Relaxed);
-                    // An instance with no structure: masked out.
-                    raw[i * 64 + 48..i * 64 + 52].fill(0);
-                }
-                raw[at..at + 8].copy_from_slice(&host_va.to_le_bytes());
-            }
-            let upload = crate::host::host().and_then(|h| h.upload_buffer((n * 64).max(64) as u64));
+                })
+            });
+            MISSING_BLAS.fetch_add(missing, Ordering::Relaxed);
+            let upload = crate::host::host()
+                .and_then(|h| h.upload_buffer((n * INSTANCE_SIZE).max(INSTANCE_SIZE) as u64));
             let Some((upload, data)) = upload else {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -469,7 +607,7 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                    Flags: flags(*f),
+                    Flags: flags(*f, refit),
                     NumDescs: *count,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -483,11 +621,27 @@ fn build_one(
     // SAFETY: inputs naming live host memory (or none).
     unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
     if info.ResultDataMaxSizeInBytes == 0 {
+        SKIP_PREBUILD.fetch_add(1, Ordering::Relaxed);
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let result_size = info.ResultDataMaxSizeInBytes.next_multiple_of(256);
-    let scratch_size = info.ScratchDataSizeInBytes.next_multiple_of(256);
+    let scratch_size = if refit {
+        info.UpdateScratchDataSizeInBytes
+    } else {
+        info.ScratchDataSizeInBytes
+    }
+    .next_multiple_of(256);
+    let source_va = if refit {
+        let Some(src) = store.by_title.get(&source_title) else {
+            return;
+        };
+        host.keep(&src.buffer);
+        // SAFETY: a live buffer.
+        unsafe { src.buffer.GetGPUVirtualAddress() }
+    } else {
+        0
+    };
     // The result buffer: kept for this title address, made bigger when needed.
     let fits = store
         .by_title
@@ -502,70 +656,117 @@ fn build_one(
             return;
         };
         BYTES.fetch_add(result_size, Ordering::Relaxed);
-        if let Some(old) = store.by_title.insert(
-            dest,
-            Structure {
-                buffer: buf,
-                size: result_size,
-                sig,
-                used: frame,
-            },
-        ) {
+        let fresh = Structure {
+            buffer: buf,
+            size: result_size,
+            sig,
+            used: frame,
+            top_built: false,
+            built: false,
+            updatable: false,
+            shape: 0,
+        };
+        if let Some(old) = store.by_title.insert(dest, fresh) {
             // The list may still read the old one: it holds it until done.
             host.keep(&old.buffer);
-            BYTES.fetch_sub(
-                old.size.min(BYTES.load(Ordering::Relaxed)),
-                Ordering::Relaxed,
-            );
+            sub_bytes(old.size);
         }
+    } else if let Some(st) = store.by_title.get_mut(&dest) {
+        st.sig = sig;
+        st.used = frame;
+    }
+    let top = matches!(b, Build::Top { .. });
+    let mut scratch_at = 0;
+    let mut scratch_want = scratch_size;
+    if let Some(batch) = batch.as_deref_mut() {
+        let arena = store.scratch.as_ref().map_or(0, |s| s.size);
+        let reads = if refit { source_title } else { 0 };
+        if batch.must_flush(top, dest, reads, scratch_size, arena) {
+            barrier_all(l4);
+            batch.flushed();
+        }
+        scratch_want = scratch_size.max(batch::ARENA_MIN);
     }
     let scratch_fits = store
         .scratch
         .as_ref()
-        .is_some_and(|s| s.size >= scratch_size);
+        .is_some_and(|s| s.size >= batch.as_ref().map_or(0, |b| b.used()) + scratch_size);
     if !scratch_fits {
-        let Some(buf) = buffer(device, scratch_size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
+        if let Some(batch) = batch.as_deref_mut()
+            && batch.pending()
+        {
+            barrier_all(l4);
+            batch.flushed();
+        }
+        let Some(buf) = buffer(device, scratch_want, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
             return;
         };
-        if let Some(old) = store.scratch.replace(Structure {
+        let fresh = Structure {
             buffer: buf,
-            size: scratch_size,
+            size: scratch_want,
             sig: 0,
             used: frame,
-        }) {
+            top_built: false,
+            built: false,
+            updatable: false,
+            shape: 0,
+        };
+        if let Some(old) = store.scratch.replace(fresh) {
             host.keep(&old.buffer);
         }
     }
     let (Some(result), Some(scratch)) = (store.by_title.get(&dest), store.scratch.as_ref()) else {
         return;
     };
+    if let Some(batch) = batch.as_deref_mut() {
+        scratch_at = batch.take(top, dest, scratch_size);
+    }
     // SAFETY: live buffers.
     let desc = unsafe {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: result.buffer.GetGPUVirtualAddress(),
             Inputs: inputs,
-            SourceAccelerationStructureData: 0,
-            ScratchAccelerationStructureData: scratch.buffer.GetGPUVirtualAddress(),
+            SourceAccelerationStructureData: source_va,
+            ScratchAccelerationStructureData: scratch.buffer.GetGPUVirtualAddress() + scratch_at,
         }
     };
     // SAFETY: an open list; the description names live buffers.
     unsafe { l4.BuildRaytracingAccelerationStructure(&desc, None) };
-    // The shared scratch and this result are ready before the next build reads them.
-    let barriers = [uav_barrier(&scratch.buffer), uav_barrier(&result.buffer)];
-    // SAFETY: an open list.
-    unsafe { l4.ResourceBarrier(&barriers) };
+    if batch.is_none() {
+        // The shared scratch and this result are ready before the next build reads them.
+        let barriers = [uav_barrier(&scratch.buffer), uav_barrier(&result.buffer)];
+        // SAFETY: an open list.
+        unsafe { l4.ResourceBarrier(&barriers) };
+        BARRIERS.fetch_add(1, Ordering::Relaxed);
+    }
     host.keep(&result.buffer);
     host.keep(&scratch.buffer);
     if let Some(upload) = instance_upload {
         host.keep(&upload);
     }
+    if let Some(st) = store.by_title.get_mut(&dest) {
+        st.built = true;
+        st.updatable = refit::host_flags(title_flags, refit) & refit::ALLOW_UPDATE != 0;
+        st.shape = shape;
+    }
     match b {
-        Build::Bottom { .. } => {
-            if BUILT_BOTTOM.fetch_add(1, Ordering::Relaxed) == 0 {
-                tracing::info!(dest = format_args!("{dest:#x}"), result_size, "native bvh: first BLAS built");
+        _ if refit => {
+            if let (Build::Top { .. }, Some(st)) = (b, store.by_title.get_mut(&dest)) {
+                st.top_built = true;
             }
+            REFIT.fetch_add(1, Ordering::Relaxed);
+        }
+        Build::Bottom { .. } => {
+            BUILT_BOTTOM.fetch_add(1, Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(dest = format_args!("{dest:#x}"), result_size, "native bvh: first BLAS built");
+            });
         }
         Build::Top { count, .. } => {
+            if let Some(st) = store.by_title.get_mut(&dest) {
+                st.top_built = true;
+            }
             let n = u64::from(*count);
             if n > 0 {
                 let prev_dest = LATEST_TLAS_DEST.load(Ordering::Relaxed);
@@ -578,11 +779,55 @@ fn build_one(
                     LATEST_TLAS_VA.store(desc.DestAccelerationStructureData, Ordering::Release);
                 }
             }
-            if BUILT_TOP.fetch_add(1, Ordering::Relaxed) == 0 {
+            BUILT_TOP.fetch_add(1, Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
                 tracing::info!(dest = format_args!("{dest:#x}"), instances = n, va = format_args!("{:#x}", desc.DestAccelerationStructureData), "native bvh: first TLAS built");
-            }
+            });
         }
     }
+}
+
+fn refit_planned(store: &Store, b: &Build, source_title: u64, shape: u64) -> bool {
+    let dest = match b {
+        Build::Bottom { dest, .. } | Build::Top { dest, .. } => *dest,
+    };
+    let source = store.by_title.get(&source_title).map(|s| refit::Source {
+        updatable: s.updatable,
+        shape: s.shape,
+        size: s.size,
+        built: s.built,
+    });
+    let Err(why) = refit::plan(source, shape, source_title == dest) else {
+        return true;
+    };
+    REFIT_REFUSED.fetch_add(1, Ordering::Relaxed);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            reason = ?why,
+            dest = format!("{dest:#x}"),
+            source = format!("{source_title:#x}"),
+            top = matches!(b, Build::Top { .. }),
+            "native bvh refit: an update built from scratch (the first 8)"
+        );
+    }
+    false
+}
+
+fn barrier_all(l4: &ID3D12GraphicsCommandList4) {
+    let all = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    // SAFETY: an open list; a barrier naming no resource.
+    unsafe { l4.ResourceBarrier(&[all]) };
+    BARRIERS.fetch_add(1, Ordering::Relaxed);
 }
 
 fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
@@ -612,9 +857,20 @@ fn summary(kept: usize) {
         bottom = BUILT_BOTTOM.swap(0, Ordering::Relaxed),
         top = BUILT_TOP.swap(0, Ordering::Relaxed),
         skipped = SKIPPED.swap(0, Ordering::Relaxed),
+        skip_geom = SKIP_GEOM.swap(0, Ordering::Relaxed),
+        skip_addr = SKIP_HOST_ADDR.swap(0, Ordering::Relaxed),
+        skip_top = SKIP_TOP_READ.swap(0, Ordering::Relaxed),
+        skip_pre = SKIP_PREBUILD.swap(0, Ordering::Relaxed),
+        skip_copy = SKIP_COPY.swap(0, Ordering::Relaxed),
         instances_without_ours = MISSING_BLAS.swap(0, Ordering::Relaxed),
         reused = REUSED.swap(0, Ordering::Relaxed),
         freed = FREED.swap(0, Ordering::Relaxed),
+        aliased = ALIASED.swap(0, Ordering::Relaxed),
+        refused = REFUSED.swap(0, Ordering::Relaxed),
+        updates_asked = UPDATES_ASKED.swap(0, Ordering::Relaxed),
+        refit = REFIT.swap(0, Ordering::Relaxed),
+        refit_refused = REFIT_REFUSED.swap(0, Ordering::Relaxed),
+        barriers = BARRIERS.swap(0, Ordering::Relaxed),
         structures_kept = kept,
         mb_live = BYTES.load(Ordering::Relaxed) >> 20,
         main_tlas_instances = LATEST_TLAS_INSTANCES.load(Ordering::Relaxed),
@@ -625,6 +881,132 @@ fn summary(kept: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tri(vb: u64) -> Triangles {
+        Triangles {
+            opaque: true,
+            transform: 0,
+            index_format: 57,
+            vertex_format: 6,
+            index_count: 3,
+            vertex_count: 3,
+            index_buffer: 0x100,
+            vertex_buffer: vb,
+            stride: 12,
+        }
+    }
+
+    #[test]
+    fn off_by_default() {
+        assert!(std::env::var_os("VICTORY_NATIVE_BVH").is_none());
+        assert!(!on());
+        build(
+            std::ptr::null(),
+            &[Build::Top {
+                dest: 1,
+                source: 0,
+                flags: 0,
+                count: 0,
+                instances: 0,
+            }],
+        );
+        assert_eq!(BUILT_TOP.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn signature_follows_the_inputs() {
+        let a = signature(0, &[tri(0x200)]);
+        assert_eq!(a, signature(0, &[tri(0x200)]));
+        assert_ne!(a, signature(0, &[tri(0x300)]));
+        assert_ne!(a, signature(4, &[tri(0x200)]));
+        assert_eq!(a & 1, 1);
+    }
+
+    #[test]
+    fn only_formats_dxr_takes_are_built() {
+        assert!(geometry_ok(&tri(0x200), false));
+        let rgba8 = Triangles {
+            vertex_format: 28,
+            ..tri(0x200)
+        };
+        assert!(!geometry_ok(&rgba8, false));
+        assert!(geometry_ok(&rgba8, true));
+        assert!(!geometry_ok(
+            &Triangles {
+                vertex_format: 2,
+                ..tri(0x200)
+            },
+            true
+        ));
+        assert!(!geometry_ok(
+            &Triangles {
+                index_format: 0,
+                ..tri(0x200)
+            },
+            true
+        ));
+        assert!(!geometry_ok(
+            &Triangles {
+                index_count: 4,
+                ..tri(0x200)
+            },
+            true
+        ));
+        let plain = Triangles {
+            index_buffer: 0,
+            index_format: 0,
+            vertex_count: 6,
+            ..tri(0x200)
+        };
+        assert!(geometry_ok(&plain, false));
+        assert!(!geometry_ok(
+            &Triangles {
+                vertex_count: 7,
+                ..plain
+            },
+            false
+        ));
+        assert!(!geometry_ok(
+            &Triangles {
+                stride: 0,
+                ..tri(0x200)
+            },
+            false
+        ));
+    }
+
+    #[test]
+    fn clones_and_compactions_alias_their_source() {
+        assert!(copy_keeps_rays(0));
+        assert!(copy_keeps_rays(1));
+        assert!(!copy_keeps_rays(2));
+        assert!(!copy_keeps_rays(3));
+        assert!(!copy_keeps_rays(4));
+        copy(0x2000, 0x1000, 1);
+        assert_eq!(ALIASED.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn instances_get_host_bottom_levels_or_are_masked_out() {
+        let mut raw = vec![0u8; 2 * INSTANCE_SIZE];
+        for (i, inst) in raw.chunks_exact_mut(INSTANCE_SIZE).enumerate() {
+            inst[INSTANCE_MASK_AT..INSTANCE_MASK_AT + 4]
+                .copy_from_slice(&0xff00_0007u32.to_le_bytes());
+            inst[INSTANCE_BLAS_AT..].copy_from_slice(&(0x1000 * (i as u64 + 1)).to_le_bytes());
+        }
+        let missing = retarget_instances(&mut raw, |t| if t == 0x1000 { 0xdead_0000 } else { 0 });
+        assert_eq!(missing, 1);
+        let blas = |i: usize| {
+            let at = i * INSTANCE_SIZE + INSTANCE_BLAS_AT;
+            u64::from_le_bytes(raw[at..at + 8].try_into().unwrap())
+        };
+        let mask = |i: usize| {
+            let at = i * INSTANCE_SIZE + INSTANCE_MASK_AT;
+            u32::from_le_bytes(raw[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!((blas(0), mask(0)), (0xdead_0000, 0xff00_0007));
+        assert_eq!((blas(1), mask(1)), (0, 0));
+    }
 
     /// End-to-end hardware DXR 1.1 smoke test: builds a 1-triangle BLAS + TLAS
     /// on the host GPU, compiles & dispatches `victory_shader::emit::ray_query_smoke_dxil()`

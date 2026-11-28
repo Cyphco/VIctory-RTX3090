@@ -565,8 +565,21 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Cached RT walk classification and SRV table bindings (`crate::rt_bind`).
+    #[cfg(windows)]
+    ray_views: OnceLock<Option<(Walks, Vec<(u8, u32, u32)>)>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// How a compute pipeline walks ray-tracing acceleration structures (`crate::rt_bind`).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Walks {
+    Glass,
+    VBuffer,
+    Trace,
+    Shadow(victory_shader::emit::ShadowBinding),
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -601,6 +614,61 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Ray-tracing walk classification and table SRV bindings for compute pipeline `this`.
+#[cfg(windows)]
+pub(crate) fn ray_views(this: This) -> Option<(Walks, Vec<(u8, u32, u32)>)> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    p.ray_views
+        .get_or_init(|| {
+            let [s] = p.shaders.as_slice() else {
+                return None;
+            };
+            if s.stage != "compute" {
+                return None;
+            }
+            let t = s.translated()?;
+            let views: Vec<(u8, u32, u32)> = t
+                .used
+                .iter()
+                .filter(|u| {
+                    u.root == victory_shader::RootType::Table
+                        && u.kind == victory_shader::ResourceType::Srv
+                })
+                .map(|u| (u.slot, u.table_offset_dwords, u.lower_bound))
+                .collect();
+            let walk = if s.is(victory_shader::emit::GLASS_TRACE) {
+                Walks::Glass
+            } else if let Some(b) = victory_shader::emit::shadow_binding(&s.hash).or_else(|| {
+                s.stands_for()
+                    .iter()
+                    .find_map(|h| victory_shader::emit::shadow_binding(h))
+            }) {
+                Walks::Shadow(b)
+            } else {
+                let name = s.program_name();
+                if name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("CS_RaytraceVBuffer"))
+                {
+                    Walks::VBuffer
+                } else if t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS)
+                    || name
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Ray") || n.contains("BVH"))
+                {
+                    Walks::Trace
+                } else {
+                    return None;
+                }
+            };
+            Some((walk, views))
+        })
+        .clone()
 }
 
 /// Host pipelines queued and not made yet.
@@ -746,6 +814,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        ray_views: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

@@ -106,6 +106,7 @@ impl<'a> Lower<'a> {
             .map(|n| n.1)
             .ok_or("an untracked ray-tracing structure")?;
         let (sort, barycentrics) = match nodes {
+            BvhNodes::Native(_) => (true, true),
             BvhNodes::Resource => (true, true),
             BvhNodes::Memory { word1, word3 } => (
                 word1 & bvh::BOX_SORT != 0,
@@ -129,6 +130,19 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|&v| self.as_float(v))
             .collect();
+        if let BvhNodes::Native(marker) = nodes {
+            self.glass_query(
+                inst,
+                dst,
+                guard,
+                marker,
+                x[0],
+                [f[1], f[2], f[3]],
+                [f[4], f[5], f[6]],
+                f[0],
+            );
+            return Ok(());
+        }
         let ray = Ray {
             extent: f[0],
             origin: [f[1], f[2], f[3]],
@@ -137,6 +151,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let at = match nodes {
+            BvhNodes::Native(_) => unreachable!(),
             BvhNodes::Resource => {
                 let src = self
                     .descriptors

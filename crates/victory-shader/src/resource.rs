@@ -174,6 +174,9 @@ pub enum BvhNodes {
     /// (the title: the whole address space, or one structure's address in
     /// dword 0). Dwords 1 and 3, which hold its flags.
     Memory { word1: u32, word3: u32 },
+    /// Host inline ray query marker inserted by [`crate::emit::glass_splice`] /
+    /// [`crate::emit::shadow_patch`].
+    Native(crate::emit::glass_splice::Marker),
 }
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
@@ -258,6 +261,10 @@ pub fn track(
             };
             match &inst.fields {
                 Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
+                    if let Some(marker) = crate::emit::glass_splice::marker(rsrc) {
+                        out.bvh.push((site, BvhNodes::Native(marker)));
+                        continue;
+                    }
                     // The ray and node test names no texture. A descriptor
                     // whose flag dwords the code sets as numbers and whose
                     // type is a ray-tracing structure is a range of title

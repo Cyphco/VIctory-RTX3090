@@ -2060,7 +2060,22 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            let has_glass_user = t.host.user_data.iter().any(|u| {
+                u.root == RootType::Other(victory_shader::emit::USER_GLASS_NATIVE)
+            });
+            let rt = if compute {
+                let alpha = p.name.contains("Alpha") || p.name.contains("alpha");
+                crate::rt_bind::dispatch(self.pipeline as This, alpha, |slot| {
+                    match self.roots_ref(true).get(usize::from(slot)) {
+                        Some(&Root::Table(table)) => Some(table),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
             if t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS)
+                && !has_glass_user
                 && crate::native_rt::latest_tlas_va().is_none()
             {
                 once!("a native RayQuery shader ran before any host TLAS was built: the draw is dropped until the first TLAS arrives");
@@ -2096,8 +2111,16 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                        values[u.index as usize] = match kind {
+                            victory_shader::emit::USER_GLASS_NATIVE => rt.map_or(0, |_| 1),
+                            victory_shader::emit::USER_SHADOW_BASE_FIRST => {
+                                rt.map_or(0, |b| b.bases[0])
+                            }
+                            victory_shader::emit::USER_SHADOW_BASE_SECOND => {
+                                rt.map_or(0, |b| b.bases[1])
+                            }
+                            _ => self.host_word(compute, kind, u.slot, u.dword, memory.as_ref()),
+                        };
                         continue;
                     }
                     let fresh = made
@@ -2124,13 +2147,35 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
-                    if srv && slot == victory_shader::emit::SLOT_TLAS {
-                        // Ours: the most recently built native DXR 1.1 host TLAS.
-                        if let Some(va) = crate::native_rt::latest_tlas_va() {
-                            static FIRST_BIND: std::sync::Once = std::sync::Once::new();
-                            FIRST_BIND.call_once(|| {
-                                tracing::info!(param, compute, va = format_args!("{va:#x}"), "native RayQuery: first SLOT_TLAS root SRV bound");
-                            });
+                    if srv
+                        && (slot == victory_shader::emit::SLOT_TLAS
+                            || slot == victory_shader::emit::SLOT_TLAS_NEAR)
+                    {
+                        let va = match rt {
+                            Some(b) => {
+                                let (primary, backup) =
+                                    if slot == victory_shader::emit::SLOT_TLAS_NEAR {
+                                        (b.host[1], b.host[0])
+                                    } else {
+                                        (b.host[0], b.host[1])
+                                    };
+                                if primary != 0 {
+                                    Some(primary)
+                                } else if backup != 0 {
+                                    Some(backup)
+                                } else {
+                                    crate::native_rt::latest_tlas_va()
+                                }
+                            }
+                            None => crate::native_rt::latest_tlas_va(),
+                        };
+                        if let Some(va) = va {
+                            if slot == victory_shader::emit::SLOT_TLAS {
+                                static FIRST_BIND: std::sync::Once = std::sync::Once::new();
+                                FIRST_BIND.call_once(|| {
+                                    tracing::info!(param, compute, va = format_args!("{va:#x}"), "native RayQuery: first SLOT_TLAS root SRV bound");
+                                });
+                            }
                             // SAFETY: an open list; live host TLAS GPU VA.
                             unsafe {
                                 if compute {
@@ -2189,6 +2234,21 @@ impl State {
                                 }
                             },
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
+                        match self.heap_view_addresses(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads heap view addresses without a view heap set"),
                         }
                         continue;
                     }
@@ -2588,6 +2648,26 @@ impl State {
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// The GPU address of the bound view heap's per-slot title view addresses table
+    /// (`SLOT_VIEW_ADDRESSES`).
+    fn heap_view_addresses(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.view_addresses_gpu()?;
+        // Tag bit 2 (distinct from `heap_buffers` and `heap_strides`).
+        if list.first_use(gpu as usize | 4)
+            && let Some(buffer) = host.view_addresses_buffer()
         {
             list.keep(buffer);
         }

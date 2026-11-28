@@ -84,6 +84,8 @@ mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod rt_bind;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;

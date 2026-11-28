@@ -198,7 +198,10 @@ impl TraversePlan {
         let bvh_inst_by_block: HashMap<usize, usize> =
             res.bvh.iter().map(|&((b, i), _)| (b, i)).collect();
 
-        for &((bvh_b, bvh_i), _) in &res.bvh {
+        for &((bvh_b, bvh_i), nodes) in &res.bvh {
+            if matches!(nodes, crate::resource::BvhNodes::Native(_)) {
+                continue;
+            }
             if plan.block_to_header.contains_key(&bvh_b) {
                 continue;
             }
@@ -2222,6 +2225,7 @@ impl<'a> Lower<'a> {
         self.s.trace_ray_inline(
             entry,
             rq,
+            super::super::shader::SLOT_TLAS,
             zero_i32,
             mask,
             [ox, oy, oz],

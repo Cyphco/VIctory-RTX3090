@@ -701,6 +701,9 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
+    /// Host DXR top-level acceleration structure built before dispatch ([`Host::dispatch`] only).
+    #[cfg(test)]
+    Tlas(Option<super::host_tlas::Scene>),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -938,7 +941,9 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Tlas(_) => {
+                        return Err("root views in a draw".into());
+                    }
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1566,6 +1571,13 @@ impl Host {
                             list.SetComputeRootConstantBufferView(*param, va);
                         }
                         keep.push(b);
+                    }
+                    Root::Tlas(scene) => {
+                        let va = match scene {
+                            Some(s) => super::host_tlas::build(&dev, &list, s, &mut keep)?,
+                            None => 0,
+                        };
+                        list.SetComputeRootShaderResourceView(*param, va);
                     }
                 }
             }

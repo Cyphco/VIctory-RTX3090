@@ -164,6 +164,8 @@ pub fn on() -> bool {
         std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1")
             || std::env::var_os("VICTORY_NATIVE_BVH").is_some_and(|v| v == "1")
             || std::env::var_os("VICTORY_NATIVE_RAYS").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_NATIVE_GLASS").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_NATIVE_SHADOW").is_some_and(|v| v == "1")
     })
 }
 
@@ -175,6 +177,7 @@ unsafe fn parse_native_build(desc: &BuildDesc) -> Option<victory_gpu::native_rt:
     if inputs.kind == 0 {
         return (inputs.layout == 0).then_some(Build::Top {
             dest: desc.dest,
+            source: desc.source,
             flags: inputs.flags,
             count: inputs.count,
             instances: inputs.descs,
@@ -220,6 +223,7 @@ unsafe fn parse_native_build(desc: &BuildDesc) -> Option<victory_gpu::native_rt:
     }
     Some(Build::Bottom {
         dest: desc.dest,
+        source: desc.source,
         flags: inputs.flags,
         geometries,
     })

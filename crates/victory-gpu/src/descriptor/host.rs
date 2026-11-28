@@ -15,6 +15,8 @@ use super::slots::DynamicSlots;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+mod view_addresses;
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -185,6 +187,9 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps: the title address (`u64` low/high pairs) of the buffer/structure view
+    /// at each title slot (`victory_shader::emit::SLOT_VIEW_ADDRESSES`).
+    view_addresses: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2104,6 +2109,7 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let view_addresses = if !sampler { view_addresses::make() } else { None };
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2130,6 +2136,7 @@ impl HostHeap {
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
+            view_addresses,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
@@ -2339,6 +2346,16 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// The GPU address of the per-slot title view addresses table (`SLOT_VIEW_ADDRESSES`).
+    pub(crate) fn view_addresses_gpu(&self) -> Option<u64> {
+        self.view_addresses.as_ref().map(|v| v.1)
+    }
+
+    /// The buffer of `SLOT_VIEW_ADDRESSES`, for a list to hold.
+    pub(crate) fn view_addresses_buffer(&self) -> Option<&ID3D12Resource> {
+        self.view_addresses.as_ref().map(|v| &v.0)
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -3213,6 +3230,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
+        view_addresses::write(&self.view_addresses, index, None);
         self.keep(index, None);
     }
 
@@ -3473,6 +3491,7 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
+        view_addresses::write(&self.view_addresses, index, view);
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -3727,6 +3746,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
+        view_addresses::write(&self.view_addresses, index, None);
         self.keep(index, None);
     }
 
@@ -3795,6 +3815,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
+        view_addresses::write(&self.view_addresses, index, None);
         self.keep(index, None);
     }
 

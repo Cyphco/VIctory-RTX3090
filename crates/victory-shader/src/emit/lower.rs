@@ -29,6 +29,18 @@ pub(super) mod intersect;
 #[path = "traverse.rs"]
 pub(super) mod traverse;
 
+/// Spliced glass/shadow inline ray-query emitter (`VICTORY_NATIVE_GLASS` / `VICTORY_NATIVE_SHADOW`).
+#[path = "glass_query.rs"]
+mod glass_query;
+
+/// Heap view title address reader (`VICTORY_HEAP_VIEW_ADDRESS=1`).
+#[path = "heap_address.rs"]
+pub(super) mod heap_address;
+
+/// Lane masks written by scalar ops elsewhere (`VICTORY_MASK_ELSEWHERE=1`).
+#[path = "mask_elsewhere.rs"]
+pub(super) mod mask_elsewhere;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -477,6 +489,8 @@ struct Lower<'a> {
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
     mask_ok: bool,
+    /// Lower scalar ops purely numerically (for `mask_elsewhere`).
+    numeric_sop: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: HashMap<Value, (V, V)>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
@@ -2293,6 +2307,7 @@ impl<'a> Lower<'a> {
                 _ => MaskData::None,
             },
             mask_ok: false,
+            numeric_sop: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
             def_block: p
@@ -3115,6 +3130,21 @@ impl<'a> Lower<'a> {
                     {
                         Val::I32(self.s.m.i32(0))
                     }
+                    None if n == super::glass_splice::SELECTOR => Val::I32(self.host_word(
+                        RootType::Other(super::shader::USER_GLASS_NATIVE),
+                        0,
+                        0,
+                    )),
+                    None if n == super::shadow_patch::BASES[0] => Val::I32(self.host_word(
+                        RootType::Other(super::shader::USER_SHADOW_BASE_FIRST),
+                        0,
+                        0,
+                    )),
+                    None if n == super::shadow_patch::BASES[1] => Val::I32(self.host_word(
+                        RootType::Other(super::shader::USER_SHADOW_BASE_SECOND),
+                        0,
+                        0,
+                    )),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -4400,6 +4430,9 @@ impl<'a> Lower<'a> {
         let made = self.def_block.get(&lo).copied();
         let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
+            if let Some(x) = self.mask_by_writer(v) {
+                return Ok(x);
+            }
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
@@ -6848,7 +6881,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some() || (!self.numeric_sop && self.is_mask(lo)) {
             return Err(LANE_MASK);
         }
         if matches!(
@@ -7822,7 +7855,9 @@ impl<'a> Lower<'a> {
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
             if count <= 4
-                && let Some((lo, hi)) = self.view_address(site)
+                && let Some((lo, hi)) = self
+                    .view_address(site)
+                    .or_else(|| self.heap_view_address(site))
             {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
@@ -7999,7 +8034,9 @@ impl<'a> Lower<'a> {
                 // a buffer whose address alone is read does.)
                 if first == 0
                     && (computed || unused.is_some())
-                    && let Some((lo, hi)) = self.view_address(site)
+                    && let Some((lo, hi)) = self
+                        .view_address(site)
+                        .or_else(|| self.heap_view_address(site))
                 {
                     words.extend([(0, lo), (1, hi)]);
                 }
