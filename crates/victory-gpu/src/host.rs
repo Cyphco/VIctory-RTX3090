@@ -7688,6 +7688,13 @@ impl HostList {
         self.note(what, None);
     }
 
+    /// As [`HostList::note_op`], but also recorded under `VICTORY_D3D12_DRED=light`
+    /// for low-frequency native DXR BVH builds (~50/frame).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_bvh(&self, what: impl FnOnce() -> String) {
+        self.note_inner(what, None, true);
+    }
+
     /// As [`HostList::note_op`], for a copy that reads the host GPU range
     /// `(address, bytes)`: the report places the faulting address in it.
     #[cfg(feature = "diagnostics")]
@@ -7697,7 +7704,12 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        self.note_inner(what, range, false);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn note_inner(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>, light: bool) {
+        if !(if light { dred_on() || dred_light() } else { dred_on() }) {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }

@@ -19,6 +19,8 @@ use super::Triangles;
 
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE`.
 pub(super) const ALLOW_UPDATE: u32 = 0x1;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION`.
+const ALLOW_COMPACTION: u32 = 0x2;
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE`.
 const PREFER_FAST_TRACE: u32 = 0x4;
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD`.
@@ -78,7 +80,9 @@ pub(super) fn top_shape(title_flags: u32, count: u32) -> u64 {
 /// with `ALLOW_UPDATE` even when the request named only `PERFORM_UPDATE`, so
 /// that the next update can be a refit.
 pub(super) fn host_flags(title_flags: u32, refit: bool, is_top: bool) -> u32 {
-    let base = title_flags & 0x1f;
+    // Host structures are never compacted (`copy()` aliases the source buffer),
+    // so strip `ALLOW_COMPACTION` alongside any update-only bits.
+    let base = title_flags & 0x1f & !ALLOW_COMPACTION;
     if refit {
         base | ALLOW_UPDATE | PERFORM_UPDATE
     } else if on() && asked(title_flags) {
@@ -191,6 +195,19 @@ mod tests {
         assert_eq!(
             host_flags(0x20 | 0x4, true, false),
             0x4 | ALLOW_UPDATE | PERFORM_UPDATE
+        );
+        // ALLOW_COMPACTION is stripped on both static builds and refits.
+        assert_eq!(
+            host_flags(ALLOW_COMPACTION | PREFER_FAST_BUILD, false, false),
+            PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            host_flags(
+                ALLOW_COMPACTION | PERFORM_UPDATE | ALLOW_UPDATE | PREFER_FAST_BUILD,
+                true,
+                false
+            ),
+            PREFER_FAST_BUILD | ALLOW_UPDATE | PERFORM_UPDATE
         );
     }
 

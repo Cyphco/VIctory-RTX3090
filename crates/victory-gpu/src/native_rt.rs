@@ -759,8 +759,13 @@ fn build_one(
         }
     };
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // Per D3D12 DXR spec, PrebuildInfo takes flags without PERFORM_UPDATE.
+    let mut prebuild_inputs = inputs;
+    prebuild_inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+        prebuild_inputs.Flags.0 & !(refit::PERFORM_UPDATE as i32),
+    );
     // SAFETY: inputs naming live host memory (or none).
-    unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&prebuild_inputs, &mut info) };
     if info.ResultDataMaxSizeInBytes == 0 {
         SKIP_PREBUILD.fetch_add(1, Ordering::Relaxed);
         SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -772,7 +777,8 @@ fn build_one(
     } else {
         info.ScratchDataSizeInBytes
     }
-    .next_multiple_of(256);
+    .next_multiple_of(256)
+    .max(256);
     let source_va = if refit {
         let Some(src) = store.by_title.get(&source_title) else {
             return;
@@ -882,15 +888,36 @@ fn build_one(
         }
     };
     #[cfg(feature = "diagnostics")]
-    host.note_op(|| {
+    host.note_bvh(|| {
         let kind = match (top, refit) {
             (false, false) => "bvh_build_bottom",
             (false, true) => "bvh_refit_bottom",
             (true, false) => "bvh_build_top",
             (true, true) => "bvh_refit_top",
         };
+        let extra = match b {
+            Build::Bottom { geometries, .. } => geometries
+                .iter()
+                .find(|g| g.vertex_count > 0 && (g.index_buffer == 0 || g.index_count > 0))
+                .map_or_else(String::new, |g| {
+                    format!(
+                        " vf={} if={} vc={} ic={} stride={} opq={} tr={:#x} ib={:#x} vb={:#x}",
+                        g.vertex_format,
+                        g.index_format,
+                        g.vertex_count,
+                        g.index_count,
+                        g.stride,
+                        g.opaque,
+                        g.transform,
+                        g.index_buffer,
+                        g.vertex_buffer
+                    )
+                }),
+            Build::Top { count, .. } => format!(" inst={count}"),
+        };
         format!(
-            "{kind} [native_rt {kind}] dest={dest:#x} descs={}",
+            "{kind} [native_rt {kind}] dest={dest:#x} src={source_title:#x} tf={title_flags:#x} hf={:#x} rsz={result_size} ssz={scratch_size} sat={scratch_at} descs={}{extra}",
+            inputs.Flags.0,
             inputs.NumDescs
         )
     });
