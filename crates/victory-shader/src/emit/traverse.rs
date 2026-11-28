@@ -351,8 +351,17 @@ fn trace_preloop_value(
                 }
                 let inst = &p.blocks[b].insts[idx];
                 match inst.name() {
-                    "v_mov_b32" | "s_mov_b32" => {
-                        cur = inst.reads.first().map(|&(_, v)| v)?;
+                    "v_mov_b32" => {
+                        let Fields::Valu(v) = &inst.fields else {
+                            return None;
+                        };
+                        cur = read_operand(inst, *v.src.first()?)?;
+                    }
+                    "s_mov_b32" => {
+                        let Fields::Sop { src, .. } = &inst.fields else {
+                            return None;
+                        };
+                        cur = read_operand(inst, *src.first()?)?;
                     }
                     "v_cndmask_b32" => {
                         // In the traversal loop, `v_cndmask_b32 v_cur, v_cur, v_world, vcc`
@@ -1224,20 +1233,20 @@ fn classify_live_out(
     // Separate constant miss defaults from non-constant hit expressions (if there are
     // multiple incoming edges from the epilogue, e.g. miss-branch + hit-fallthrough).
     let mut miss_const: Option<u32> = None;
-    let mut hit_val: Option<Value> = None;
+    let mut hit_vals_vec: Vec<Value> = Vec::new();
     let mut const_vals = Vec::new();
 
     for &v in args {
-        if let Some(c) = eval_region_const(p, defs, region_blocks, v) {
+        if let Some(c) = eval_const(p, defs, v) {
             const_vals.push(c);
-        } else {
-            hit_val = Some(v);
+        } else if !hit_vals_vec.contains(&v) {
+            hit_vals_vec.push(v);
         }
     }
 
     // Case 1: Status flag — one path brings constant `1`, another brings constant `0`
     // (e.g. `v23 = 0` on miss, `v23 = 1` at the end of the hit epilogue).
-    if hit_val.is_none() && const_vals.len() >= 2 {
+    if hit_vals_vec.is_empty() && !const_vals.is_empty() {
         let has_0 = const_vals.contains(&0);
         let has_1 = const_vals.contains(&1);
         if has_0 && has_1 && const_vals.iter().all(|&c| c == 0 || c == 1) {
@@ -1246,13 +1255,63 @@ fn classify_live_out(
                 miss_val: 0,
             });
         }
+        // All paths agree on the same constant (e.g. always 0).
+        if const_vals.iter().all(|&c| c == const_vals[0]) {
+            return Some(HitField::Const(const_vals[0]));
+        }
         return None;
     }
 
     if let Some(&c) = const_vals.first() {
         miss_const = Some(c);
     }
-    let v = hit_val?;
+
+    // If there are multiple distinct non-constant incoming values (e.g. a diamond inside
+    // the epilogue where both branches produce the same HitField, or one branch is a
+    // pre-loop miss value), classify each and merge if compatible.
+    if hit_vals_vec.len() > 1 {
+        let mut classified: Option<HitField> = None;
+        for &hv in &hit_vals_vec {
+            let Some(f) = classify_live_out(p, defs, region_blocks, hit_vals, &[hv], depth - 1)
+            else {
+                continue;
+            };
+            let f = override_miss(f, miss_const);
+            if let Some(prev) = classified {
+                if prev != f {
+                    return None;
+                }
+            } else {
+                classified = Some(f);
+            }
+        }
+        return classified;
+    }
+
+    let v = *hit_vals_vec.first()?;
+
+    // If `v` is a Phi inside `region_blocks`, expand its non-self incoming args recursively
+    // so internal status phis (`[0, 1]`), pre-loop miss defaults, and nested epilogue phis
+    // are all handled uniformly.
+    if let Some(&Def::Phi(pb, pidx)) = defs.get(&v)
+        && region_blocks.contains(&pb)
+    {
+        let phi = &p.blocks[pb].phis[pidx];
+        let mut sub_args: Vec<Value> = phi
+            .args
+            .iter()
+            .copied()
+            .filter(|&a| a != v)
+            .collect();
+        sub_args.sort_by_key(|a| a.0);
+        sub_args.dedup();
+        if !sub_args.is_empty()
+            && let Some(f) =
+                classify_live_out(p, defs, region_blocks, hit_vals, &sub_args, depth - 1)
+        {
+            return Some(override_miss(f, miss_const));
+        }
+    }
 
     // Unwrap epilogue-internal phis (choosing the non-constant / hit-path branch).
     let (v, inner_miss) = unwrap_epilogue_phi(p, defs, region_blocks, v);
@@ -1295,7 +1354,14 @@ fn classify_live_out(
     match inst.name() {
         // `v_mov_b32`: unwrap and re-classify.
         "v_mov_b32" => {
-            let src = inst.reads.first().map(|&(_, s)| s)?;
+            let Fields::Valu(val) = &inst.fields else {
+                return None;
+            };
+            let op = *val.src.first()?;
+            if let Some(c) = const_u32(op) {
+                return Some(HitField::Const(c));
+            }
+            let src = read_operand(inst, op)?;
             if hit_vals.bary_u.contains(&src) {
                 return Some(HitField::BaryU {
                     miss_bits: miss_u32.unwrap_or(0),
@@ -1521,19 +1587,11 @@ fn override_miss(field: HitField, miss: Option<u32>) -> HitField {
     }
 }
 
-fn eval_region_const(
-    p: &Program,
-    defs: &HashMap<Value, Def>,
-    region_blocks: &HashSet<usize>,
-    mut v: Value,
-) -> Option<u32> {
+fn eval_const(p: &Program, defs: &HashMap<Value, Def>, mut v: Value) -> Option<u32> {
     for _ in 0..8 {
         let Def::Inst(b, idx) = *defs.get(&v)? else {
             return None;
         };
-        if !region_blocks.contains(&b) {
-            return None;
-        }
         let inst = &p.blocks[b].insts[idx];
         match inst.name() {
             "v_mov_b32" => {
@@ -1579,7 +1637,7 @@ fn unwrap_epilogue_phi(
         let phi = &p.blocks[b].phis[idx];
         let mut non_const = None;
         for &a in &phi.args {
-            if let Some(c) = eval_region_const(p, defs, region_blocks, a) {
+            if let Some(c) = eval_const(p, defs, a) {
                 miss = Some(c);
             } else if a != v {
                 non_const = Some(a);

@@ -290,8 +290,8 @@ pub fn build(list: *const Object, builds: &[Build]) {
             let Ok(l4) = host.list.cast::<ID3D12GraphicsCommandList4>() else {
                 return false;
             };
-            let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
-            let store = store.get_or_insert_with(|| Store {
+            let mut store_guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
+            let store = store_guard.get_or_insert_with(|| Store {
                 by_title: HashMap::new(),
                 scratch: None,
             });
@@ -314,7 +314,9 @@ pub fn build(list: *const Object, builds: &[Build]) {
             for b in &builds {
                 build_one(device, &device5, &l4, host, store, b);
             }
-            summary();
+            let kept = store.by_title.len();
+            drop(store_guard);
+            summary(kept);
             false
         }),
     );
@@ -597,7 +599,7 @@ fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 }
 
 /// Every 5 s: what was built since.
-fn summary() {
+fn summary(kept: usize) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
@@ -605,11 +607,7 @@ fn summary() {
         return;
     }
     *last = Some(now);
-    let kept = STORE
-        .lock()
-        .ok()
-        .and_then(|s| s.as_ref().map(|s| s.by_title.len()))
-        .unwrap_or(0);
+    drop(last);
     tracing::info!(
         bottom = BUILT_BOTTOM.swap(0, Ordering::Relaxed),
         top = BUILT_TOP.swap(0, Ordering::Relaxed),
