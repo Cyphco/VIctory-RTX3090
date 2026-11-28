@@ -3821,11 +3821,34 @@ fn host_fence_completion_rejects_removed_device() {
     assert!(fence_reached(8, 7));
 }
 
+#[cfg(test)]
+#[test]
+fn a_lost_device_is_named_not_its_fence_value() {
+    let lost = fence_short("relay", u64::MAX, 312_701);
+    assert!(lost.starts_with("relay: the device was lost before fence value 312701"), "{lost}");
+    assert!(!lost.contains("18446744073709551615"), "{lost}");
+    assert_eq!(fence_short("relay", 6, 7), "relay: fence 6 did not reach 7");
+}
+
 /// Whether a fence's completed value shows `target` run. `u64::MAX` is not
 /// a value the card reaches: it is what `GetCompletedValue` answers when the
 /// device is gone.
 fn fence_reached(completed: u64, target: u64) -> bool {
     completed != u64::MAX && completed >= target
+}
+
+/// What [`wait_host_fence`] says when `target` was not reached. A lost
+/// device is named as such: its fences all read `u64::MAX`, and printed as
+/// a value (`fence 18446744073709551615 did not reach 312701`) it read as
+/// an underflow of ours (#972). Why it was lost, hung or reset, is not asked
+/// here: [`fail`] adds the device's removal reason to the same line
+/// (`; device removed: ... (0x887A0006)`).
+fn fence_short(context: &str, completed: u64, target: u64) -> String {
+    if completed == u64::MAX {
+        format!("{context}: the device was lost before fence value {target} was reached (once it is, every fence reads u64::MAX)")
+    } else {
+        format!("{context}: fence {completed} did not reach {target}")
+    }
 }
 
 /// Waits for `target` on `fence` and reports what went wrong instead of
@@ -3849,9 +3872,7 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     }
     let completed = unsafe { fence.GetCompletedValue() };
     if !fence_reached(completed, target) {
-        fail(format_args!(
-            "{context}: fence {completed} did not reach {target}"
-        ));
+        fail(format_args!("{}", fence_short(context, completed, target)));
     }
 }
 
@@ -4926,7 +4947,7 @@ impl Host {
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                    dirty.push((shadow.clone(), Arc::new(Vec::new())));
                 }
             }
         }
@@ -4968,7 +4989,7 @@ impl Host {
                             continue;
                         };
                         if own.is_none() {
-                            for &(a, b) in ranges {
+                            for &(a, b) in ranges.iter() {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
                         }
@@ -8813,6 +8834,8 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
+    ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -9137,6 +9160,7 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.ahead_snap.clear();
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -9445,35 +9469,55 @@ impl Batch {
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         const FEW: usize = 256;
+        const MANY_CHUNK: usize = 8;
         let mut spans = spans;
         let many = spans.len() > FEW;
+        let kept = crate::watch::is_kept();
         if !many {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !lean::polled(lean::Poll::Front, shadow, *from, *to - *from));
+            let ahead_snap = &self.ahead_snap;
+            spans.retain(|(shadow, from, to)| !lean::polled_with(lean::Poll::Front, shadow, ahead_snap, *from, *to - *from));
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = !kept && spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
+        if many || ahead {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        }
+        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // A few copies, and no texture or only small ones (the latter with
-        // VICTORY_REFRESH_PROBE_TEXTURES): tried here first ([`lean::spread`]).
-        // taken before the closure moves `due`.
+        // VICTORY_REFRESH_PROBE_TEXTURES): tried here first ([`lean::spread_scoped`]).
+        // When `!many`, no-ops were already filtered out so every remaining span
+        // is real copy work: schedule 1 per task for maximum parallelism.
         let small = !many && (due.is_empty() || lean::textures_small(&due, spans.len()));
-        lean::spread(spans.len() + due.len(), small, move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && lean::polled(lean::Poll::Front, shadow, *from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+        let chunk = if many { MANY_CHUNK } else { 1 };
+        let span_chunks = spans.len().div_ceil(chunk);
+        lean::spread_scoped(due.len() + span_chunks, 1, small, &|lo, hi| {
+            let mut noops = 0u64;
+            for job in lo..hi {
+                // The textures first: they are the longer pieces.
+                let Some(ci) = job.checked_sub(due.len()) else {
+                    due[job].refresh();
+                    continue;
+                };
+                let start = ci * chunk;
+                let end = (start + chunk).min(spans.len());
+                for (shadow, from, to) in &spans[start..end] {
+                    if many && lean::polled_with(lean::Poll::Front, shadow, ahead_snap, *from, *to - *from) {
+                        noops += 1;
+                        continue;
+                    }
+                    Self::update(shadow, *from, *to);
+                }
             }
-            Self::update(shadow, *from, *to);
+            if noops > 0 {
+                FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
+            }
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9524,10 +9568,14 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         let small = due.len() <= 256;
-        lean::spread(due.len(), small, move |i| {
-            let (shadow, from, to) = &due[i];
-            if !lean::polled(lean::Poll::Ahead, shadow, *from, *to - *from) {
-                Self::update(shadow, *from, *to);
+        let grain = if small { 1 } else { 8 };
+        crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+        let ahead_snap = &self.ahead_snap;
+        lean::spread_scoped(due.len(), grain, small, &|lo, hi| {
+            for (shadow, from, to) in &due[lo..hi] {
+                if !lean::polled_with(lean::Poll::Ahead, shadow, ahead_snap, *from, *to - *from) {
+                    Self::update(shadow, *from, *to);
+                }
             }
         });
         // The time counted is the time it took, not the threads' sum.
@@ -9552,12 +9600,12 @@ impl Batch {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
-            let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+            crate::shadow::wide_each_scoped(self.fills.len(), PART, &|lo, hi| {
+                for &(dst, src, len) in &self.fills[lo..hi] {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
+            self.fills.clear();
         }
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
@@ -9574,8 +9622,12 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
-        crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+        crate::shadow::wide_each_scoped(self.due.len(), 1, &|lo, hi| {
+            for staging in &self.due[lo..hi] {
+                staging.refresh();
+            }
+        });
+        self.due.clear();
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
@@ -9601,17 +9653,21 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
+        const MANY_CHUNK: usize = 8;
         let light = crate::watch::light();
+        let kept = crate::watch::is_kept();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !lean::polled(lean::Poll::Barrier, shadow, *from, *to - *from));
+            let ahead_snap = &self.ahead_snap;
+            self.refreshes.retain(|(shadow, from, to)| !lean::polled_with(lean::Poll::Barrier, shadow, ahead_snap, *from, *to - *from));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = !kept && self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9631,18 +9687,30 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
+                // Zero-alloc scoped pass: grain 1 when no-ops were already filtered out,
+                // grain 8 when checking thousands of no-ops in parallel.
                 // Up to FEW copies (the retain above has run): tried here
-                // first ([`lean::spread`]); the heap's thousands are not.
-                lean::spread(refreshes.len(), refreshes.len() <= FEW, move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && lean::polled(lean::Poll::Barrier, shadow, *from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                // first ([`lean::spread_scoped`]); the heap's thousands are not.
+                let check_noop = self.refreshes.len() > FEW;
+                if check_noop || ahead {
+                    crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                }
+                let ahead_snap = &self.ahead_snap;
+                let grain = if check_noop { MANY_CHUNK } else { 1 };
+                lean::spread_scoped(self.refreshes.len(), grain, !check_noop, &|lo, hi| {
+                    let mut noops = 0u64;
+                    for (shadow, from, to) in &self.refreshes[lo..hi] {
+                        if check_noop && lean::polled_with(lean::Poll::Barrier, shadow, ahead_snap, *from, *to - *from) {
+                            noops += 1;
+                            continue;
+                        }
+                        Self::update(shadow, *from, *to);
                     }
-                    Self::update(shadow, *from, *to);
+                    if noops > 0 {
+                        FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
+                    }
                 });
+                self.refreshes.clear();
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

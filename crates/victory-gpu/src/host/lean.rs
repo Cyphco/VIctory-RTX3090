@@ -123,6 +123,7 @@ pub(super) fn textures_small(due: &[std::sync::Arc<crate::texture::Staging>], sp
 static SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// What [`spread_with`] did.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 struct Spread {
     /// How many of the `n` were done on this thread before the rest left it.
@@ -137,6 +138,7 @@ struct Spread {
 ///
 /// With no `probe`, or `small` false, or fewer than two to do: all of it goes
 /// to `wide_each` as it did.
+#[cfg(test)]
 fn spread_with(n: usize, small: bool, probe: Option<Duration>, work: impl Fn(usize) + Send + Sync + 'static) -> Spread {
     let Some(probe) = probe.filter(|_| small && n >= 2) else {
         crate::shadow::wide_each(n, work);
@@ -154,6 +156,7 @@ fn spread_with(n: usize, small: bool, probe: Option<Duration>, work: impl Fn(usi
 
 /// Calls `work` with 0, 1, ... while `elapsed` says the probe has not run out;
 /// at least once. How many it called, `n` if it called all.
+#[cfg(test)]
 fn serial_first(n: usize, probe: Duration, mut elapsed: impl FnMut() -> Duration, work: &impl Fn(usize)) -> usize {
     let mut i = 0;
     while i < n {
@@ -166,36 +169,43 @@ fn serial_first(n: usize, probe: Duration, mut elapsed: impl FnMut() -> Duration
     i
 }
 
-/// [`spread_with`] under [`probe`], counted. `small`: the caller's flush is one
-/// the probe is for (few spans, and no textures due, or with
-/// `VICTORY_REFRESH_PROBE_TEXTURES=1` only light ones: [`textures_small`]).
-pub(super) fn spread(n: usize, small: bool, work: impl Fn(usize) + Send + Sync + 'static) {
+/// Scoped, zero-allocation [`wide_each_scoped`] under [`probe`], counted. `small`:
+/// the caller's flush is one the probe is for (few spans, and no textures due,
+/// or with `VICTORY_REFRESH_PROBE_TEXTURES=1` only light ones: [`textures_small`]).
+pub(super) fn spread_scoped(n: usize, grain: usize, small: bool, work: &(dyn Fn(usize, usize) + Sync)) {
     let Some(probe) = probe().filter(|_| small && n >= 2) else {
-        // (with the split switch off no clock is read and no counter touched.)
         if !crate::shadow::refresh_split() {
-            crate::shadow::wide_each(n, work);
+            crate::shadow::wide_each_scoped(n, grain, work);
             return;
         }
         if n == 0 {
             SPLIT[0].fetch_add(1, Ordering::Relaxed);
-            crate::shadow::wide_each(n, work);
+            crate::shadow::wide_each_scoped(n, grain, work);
             return;
         }
         let started = std::time::Instant::now();
-        crate::shadow::wide_each(n, work);
+        crate::shadow::wide_each_scoped(n, grain, work);
         SPLIT[1].fetch_add(1, Ordering::Relaxed);
         SPLIT[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         SPLIT[3].fetch_add(n as u64, Ordering::Relaxed);
         return;
     };
     let started = std::time::Instant::now();
-    let done = spread_with(n, small, Some(probe), work);
-    // (The time is the whole call: the part on this thread is what the probe
-    // bounds, and when the rest went out the call is longer. The line says so.)
-    let k = usize::from(done.went);
-    PROBED[k].fetch_add(1, Ordering::Relaxed);
+    let mut here = 0;
+    while here < n {
+        work(here, here + 1);
+        here += 1;
+        if here < n && started.elapsed() >= probe {
+            break;
+        }
+    }
+    let went = here < n;
+    if went {
+        crate::shadow::wide_each_scoped(n - here, grain, &|lo, hi| work(here + lo, here + hi));
+    }
+    PROBED[usize::from(went)].fetch_add(1, Ordering::Relaxed);
     PROBED[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    PROBED[3].fetch_add(done.here as u64, Ordering::Relaxed);
+    PROBED[3].fetch_add(here as u64, Ordering::Relaxed);
 }
 
 /// Whether a range shaders write is declared to a host copy once for a whole
@@ -428,19 +438,28 @@ const POLLS: usize = 5;
 /// `VICTORY_REFRESH_SPLIT=1`, their nanoseconds.
 static POLLED: [[AtomicU64; 2]; POLLS] = [const { [const { AtomicU64::new(0) }; 2] }; POLLS];
 
+fn polled_inner(by: Poll, check: impl FnOnce() -> bool) -> bool {
+    let cell = &POLLED[by as usize];
+    cell[0].fetch_add(1, Ordering::Relaxed);
+    if !crate::shadow::refresh_split() {
+        return check();
+    }
+    let began = std::time::Instant::now();
+    let nothing = check();
+    cell[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    nothing
+}
+
 /// `shadow.nothing_new(address, len)`, counted under `by`. The call is always
 /// counted (one atomic add); the nanoseconds only with the split switch on, so
 /// that without it no clock is read here.
 pub(super) fn polled(by: Poll, shadow: &crate::shadow::Shadow, address: usize, len: usize) -> bool {
-    let cell = &POLLED[by as usize];
-    cell[0].fetch_add(1, Ordering::Relaxed);
-    if !crate::shadow::refresh_split() {
-        return shadow.nothing_new(address, len);
-    }
-    let began = std::time::Instant::now();
-    let nothing = shadow.nothing_new(address, len);
-    cell[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    nothing
+    polled_inner(by, || shadow.nothing_new(address, len))
+}
+
+/// Snapshot-aware [`polled`] using [`crate::shadow::Shadow::nothing_new_with`].
+pub(super) fn polled_with(by: Poll, shadow: &crate::shadow::Shadow, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
+    polled_inner(by, || shadow.nothing_new_with(ahead, address, len))
 }
 
 /// What made a flush of refreshes happen.
