@@ -16,12 +16,12 @@ if not exist "%VX%" (
 )
 
 rem Locate game_scarlett_master.exe
-set "GAME_EXE=%~dp0game_scarlett_master.exe"
-if not exist "%GAME_EXE%" set "GAME_EXE=%~dp0game_scarlett_master.exe"
+if exist "%~dp0local.cmd" call "%~dp0local.cmd"
+if not defined GAME_EXE if defined VICTORY_GAME_EXE set "GAME_EXE=%VICTORY_GAME_EXE%"
+if not defined GAME_EXE set "GAME_EXE=%~dp0game_scarlett_master.exe"
 if not exist "%GAME_EXE%" (
-  echo [ERROR] game_scarlett_master.exe not found at:
-  echo   %~dp0game_scarlett_master.exe
-  echo Place this script next to your dump or edit GAME_EXE inside PLAY-RTX3090.cmd.
+  echo [ERROR] game_scarlett_master.exe not found.
+  echo Set VICTORY_GAME_EXE, create local.cmd with set "GAME_EXE=...", or place next to game_scarlett_master.exe.
   pause & exit /b 1
 )
 
