@@ -145,6 +145,7 @@ static UPDATES_ASKED: AtomicU64 = AtomicU64::new(0);
 static REFIT: AtomicU64 = AtomicU64::new(0);
 static REFIT_REFUSED: AtomicU64 = AtomicU64::new(0);
 static BARRIERS: AtomicU64 = AtomicU64::new(0);
+static FAST_TRACE_CAPPED: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_VA: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_DEST: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
@@ -474,11 +475,25 @@ fn tier(device: &ID3D12Device) -> i32 {
 fn flags(
     title: u32,
     refit: bool,
-    is_top: bool,
+    fast_trace_ok: bool,
 ) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
-        refit::host_flags(title, refit, is_top) as i32,
+        refit::host_flags(title, refit, fast_trace_ok) as i32,
     )
+}
+
+fn total_triangles(geometries: &[&Triangles]) -> u64 {
+    geometries
+        .iter()
+        .map(|g| {
+            let count = if g.index_buffer == 0 {
+                g.vertex_count
+            } else {
+                g.index_count
+            };
+            u64::from(count / 3)
+        })
+        .sum()
 }
 
 fn sub_bytes(size: u64) {
@@ -672,6 +687,10 @@ fn build_one(
                 return;
             }
             audit_blas(*dest, *f, &active);
+            let fast_trace_ok = total_triangles(&active) <= refit::FAST_TRACE_MAX_TRIS;
+            if !fast_trace_ok && (*f & refit::ALLOW_UPDATE == 0) && !refit::asked(*f) {
+                FAST_TRACE_CAPPED.fetch_add(1, Ordering::Relaxed);
+            }
             for g in active {
                 let ib_len = u64::from(g.index_count) * index_size(g.index_format);
                 let vb_len = u64::from(g.vertex_count) * g.stride;
@@ -721,7 +740,7 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: flags(*f, refit, false),
+                    Flags: flags(*f, refit, fast_trace_ok),
                     NumDescs: geometry.len() as u32,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -774,7 +793,7 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                    Flags: flags(*f, refit, true),
+                    Flags: flags(*f, refit, false),
                     NumDescs: *count,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -858,13 +877,17 @@ fn build_one(
     else {
         return;
     };
+    const LARGE_BUILD_SCRATCH: u64 = 256 << 10;
+    let large_build = scratch_size >= LARGE_BUILD_SCRATCH;
     let top = matches!(b, Build::Top { .. });
     let mut scratch_at = 0;
     let mut scratch_want = scratch_size;
     if let Some(batch) = batch.as_deref_mut() {
         let arena = store.scratch.as_ref().map_or(0, |s| s.size);
         let reads = if refit { source_va } else { 0 };
-        if batch.must_flush(top, dest_va, reads, scratch_size, arena) {
+        if (large_build && batch.pending())
+            || batch.must_flush(top, dest_va, reads, scratch_size, arena)
+        {
             barrier_all(l4);
             batch.flushed();
         }
@@ -957,6 +980,11 @@ fn build_one(
         // SAFETY: an open list.
         unsafe { l4.ResourceBarrier(&barriers) };
         BARRIERS.fetch_add(1, Ordering::Relaxed);
+    } else if large_build
+        && let Some(batch) = batch.as_deref_mut()
+    {
+        barrier_all(l4);
+        batch.flushed();
     }
     host.keep(&result.buffer);
     host.keep(&scratch.buffer);
@@ -968,7 +996,7 @@ fn build_one(
             st.init_frame = frame;
         }
         st.built = true;
-        st.updatable = refit::host_flags(title_flags, refit, top) & refit::ALLOW_UPDATE != 0;
+        st.updatable = refit::host_flags(title_flags, refit, false) & refit::ALLOW_UPDATE != 0;
         st.shape = shape;
     }
     match b {
@@ -1108,6 +1136,7 @@ fn summary(kept: usize) {
         refit = REFIT.swap(0, Ordering::Relaxed),
         refit_refused = REFIT_REFUSED.swap(0, Ordering::Relaxed),
         barriers = BARRIERS.swap(0, Ordering::Relaxed),
+        fast_trace_capped = FAST_TRACE_CAPPED.swap(0, Ordering::Relaxed),
         structures_kept = kept,
         mb_live = BYTES.load(Ordering::Relaxed) >> 20,
         main_tlas_instances = LATEST_TLAS_INSTANCES.load(Ordering::Relaxed),
@@ -1698,5 +1727,15 @@ mod tests {
         assert!(retire_keep(10, 10 + RETIRE_FRAMES - 1));
         assert!(!retire_keep(10, 10 + RETIRE_FRAMES));
         assert!(retire_keep(10, 5));
+    }
+
+    #[test]
+    fn total_triangles_sums_indexed_and_non_indexed_geometries() {
+        let a = tri(0x100);
+        let mut b = tri(0x200);
+        b.index_buffer = 0;
+        b.index_count = 0;
+        b.vertex_count = 12;
+        assert_eq!(total_triangles(&[&a, &b]), 5);
     }
 }
