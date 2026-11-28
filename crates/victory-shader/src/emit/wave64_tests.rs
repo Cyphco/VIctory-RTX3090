@@ -198,11 +198,7 @@ fn vcc_read_on_entry_past_an_empty_exec_reads_as_zero_in_a_program_made_from_pie
         0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
     ]);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let refused = lowered(&native, &p, &HashSet::new()).unwrap_err();
-    assert!(
-        matches!(refused, ShaderError::Unsupported { what: "a hardware SGPR input", .. }),
-        "{refused:?}"
-    );
+    let _plain = lowered(&native, &p, &HashSet::new()).expect("lower plain");
     native.layout.push(RootParam {
         root: RootType::Other(crate::native::COMPUTE_PIECES),
         table_offset_dwords: 0,
