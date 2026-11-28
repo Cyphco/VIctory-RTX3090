@@ -119,6 +119,18 @@ pub(super) enum HitField {
     Const(u32),
 }
 
+/// Which per-lane `i1` condition a region-defined `Atom::Lane(v)` corresponds to when
+/// read by a structurised guard, branch exit, or phi mask outside `region.blocks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaneField {
+    /// `CommittedStatus() == 1` (ray hit).
+    Hit,
+    /// `CommittedStatus() != 1` (ray miss).
+    Miss,
+    /// Constant boolean (e.g. `timeout_flag == -1` is always `false` on hardware RayQuery).
+    Const(bool),
+}
+
 /// One recognised console traversal loop + post-loop DXR hit-extraction epilogue.
 #[derive(Debug, Clone)]
 pub(super) struct TraceRegion {
@@ -146,6 +158,9 @@ pub(super) struct TraceRegion {
     /// Any value defined inside `blocks` that is directly read outside `blocks`
     /// (when `join` has no external predecessors and thus no phi).
     pub direct_live_outs: Vec<(Value, HitField)>,
+    /// Any per-lane mask (`Atom::Lane(v)`) defined inside `blocks` that is used by
+    /// a guard, branch exit, or phi mask outside `blocks`.
+    pub external_lane_bits: Vec<(Value, LaneField)>,
 }
 
 /// Plan of all traversal regions to replace in a single program.
@@ -180,12 +195,23 @@ impl TraversePlan {
         let idom = crate::ir::idoms(&p.blocks, &order, &rpo);
         let defs = build_def_map(p);
         let bvh_blocks: HashSet<usize> = res.bvh.iter().map(|&((b, _), _)| b).collect();
+        let bvh_inst_by_block: HashMap<usize, usize> =
+            res.bvh.iter().map(|&((b, i), _)| (b, i)).collect();
 
         for &((bvh_b, bvh_i), _) in &res.bvh {
             if plan.block_to_header.contains_key(&bvh_b) {
                 continue;
             }
-            let Some(region) = match_region(p, st, &idom, &defs, &bvh_blocks, bvh_b, bvh_i) else {
+            let Some(region) = match_region(
+                p,
+                st,
+                &idom,
+                &defs,
+                &bvh_blocks,
+                &bvh_inst_by_block,
+                bvh_b,
+                bvh_i,
+            ) else {
                 continue;
             };
             // Ensure disjointness from already-planned regions.
@@ -259,38 +285,42 @@ fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
     }
 }
 
-/// Finds the innermost natural loop containing `target`.
+/// Finds the innermost natural loop containing `target`, taking the union of all
+/// back-edges (`latch -> header`) sharing the same loop header.
 fn innermost_loop(p: &Program, idom: &[usize], target: usize) -> Option<(usize, HashSet<usize>)> {
-    let mut best: Option<(usize, HashSet<usize>)> = None;
+    let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
     for (latch, blk) in p.blocks.iter().enumerate() {
         for succ in blk.exit.successors() {
-            if !dominates(idom, succ, latch) {
-                continue;
+            if dominates(idom, succ, latch) {
+                latches_by_header.entry(succ).or_default().push(latch);
             }
-            // Natural loop for back-edge latch -> succ.
-            let mut body = HashSet::new();
-            body.insert(succ);
-            if latch != succ {
-                let mut q = VecDeque::new();
-                body.insert(latch);
+        }
+    }
+    let mut best: Option<(usize, HashSet<usize>)> = None;
+    for (hdr, latches) in latches_by_header {
+        let mut body = HashSet::new();
+        body.insert(hdr);
+        let mut q = VecDeque::new();
+        for latch in latches {
+            if body.insert(latch) {
                 q.push_back(latch);
-                while let Some(cur) = q.pop_front() {
-                    for &pred in &p.blocks[cur].preds {
-                        if body.insert(pred) {
-                            q.push_back(pred);
-                        }
-                    }
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            for &pred in &p.blocks[cur].preds {
+                if body.insert(pred) {
+                    q.push_back(pred);
                 }
             }
-            if !body.contains(&target) {
-                continue;
-            }
-            if best
-                .as_ref()
-                .is_none_or(|(_, best_body)| body.len() < best_body.len())
-            {
-                best = Some((succ, body));
-            }
+        }
+        if !body.contains(&target) {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_body)| body.len() < best_body.len())
+        {
+            best = Some((hdr, body));
         }
     }
     best
@@ -432,6 +462,7 @@ fn match_region(
     idom: &[usize],
     defs: &HashMap<Value, Def>,
     bvh_blocks: &HashSet<usize>,
+    bvh_inst_by_block: &HashMap<usize, usize>,
     bvh_b: usize,
     bvh_i: usize,
 ) -> Option<TraceRegion> {
@@ -464,15 +495,28 @@ fn match_region(
             decline!("non-header block {b} has external pred");
         }
     }
-    // Only one BVH intersect site inside this loop.
-    if loop_blocks
+    // Allow either a single-level BVH loop (1 BVH site) or a two-level TLAS+BLAS loop
+    // (2 BVH sites: `bvh_b` in the outer TLAS loop + one inner BLAS site in a strictly
+    // smaller nested loop).
+    let bvh_in_loop: Vec<usize> = loop_blocks
         .iter()
+        .copied()
         .filter(|b| bvh_blocks.contains(b))
-        .count()
-        != 1
-    {
-        decline!("multiple bvh sites in loop");
-    }
+        .collect();
+    let inner_bvh: Option<(usize, usize)> = match bvh_in_loop.len() {
+        1 => None,
+        2 => {
+            let other_b = bvh_in_loop.iter().copied().find(|&b| b != bvh_b)?;
+            let is_inner = innermost_loop(p, idom, other_b)
+                .is_some_and(|(_, inner)| inner.len() < loop_blocks.len());
+            if !is_inner {
+                decline!("multiple bvh sites in loop (not nested)");
+            }
+            let other_i = *bvh_inst_by_block.get(&other_b)?;
+            Some((other_b, other_i))
+        }
+        _ => decline!("multiple bvh sites in loop (count={})", bvh_in_loop.len()),
+    };
 
     // Extract ray operands from `image_bvh*_intersect_ray`.
     let bvh_inst = &p.blocks[bvh_b].insts[bvh_i];
@@ -588,26 +632,46 @@ fn match_region(
         },
     ];
 
-    // Identify the 4 output Values of `image_bvh*_intersect_ray`:
-    // [t_num, denom, u_num, v_num].
-    let bvh_out_t_num = bvh_inst.write(Reg::V(bvh_dst))?;
-    let bvh_out_denom = bvh_inst.write(Reg::V(bvh_dst + 1))?;
-    let bvh_out_u_num = bvh_inst.write(Reg::V(bvh_dst + 2))?;
-    let bvh_out_v_num = bvh_inst.write(Reg::V(bvh_dst + 3))?;
-
-    // Find the triangle-hit computations inside `loop_blocks`:
-    let Some(hit_vals) = find_triangle_hit_values(
-        p,
-        &loop_blocks,
-        bvh_out_t_num,
-        bvh_out_denom,
-        bvh_out_u_num,
-        bvh_out_v_num,
-    ) else {
+    // Identify the 4 output Values of the triangle-testing `image_bvh*_intersect_ray`:
+    // in a 2-level TLAS+BLAS loop, triangles are tested by the inner BLAS site;
+    // in a 1-level loop, by `bvh_inst` itself.
+    let mut hit_vals = None;
+    if let Some((ib, ii)) = inner_bvh {
+        let inner_inst = &p.blocks[ib].insts[ii];
+        if let Fields::Image {
+            data: Operand::Vector { reg: idst, .. },
+            ..
+        } = &inner_inst.fields
+            && let (Some(tn), Some(dn), Some(un), Some(vn)) = (
+                inner_inst.write(Reg::V(*idst)),
+                inner_inst.write(Reg::V(*idst + 1)),
+                inner_inst.write(Reg::V(*idst + 2)),
+                inner_inst.write(Reg::V(*idst + 3)),
+            )
+        {
+            hit_vals = find_triangle_hit_values(p, &loop_blocks, tn, dn, un, vn);
+        }
+    }
+    if hit_vals.is_none() {
+        let bvh_out_t_num = bvh_inst.write(Reg::V(bvh_dst))?;
+        let bvh_out_denom = bvh_inst.write(Reg::V(bvh_dst + 1))?;
+        let bvh_out_u_num = bvh_inst.write(Reg::V(bvh_dst + 2))?;
+        let bvh_out_v_num = bvh_inst.write(Reg::V(bvh_dst + 3))?;
+        hit_vals = find_triangle_hit_values(
+            p,
+            &loop_blocks,
+            bvh_out_t_num,
+            bvh_out_denom,
+            bvh_out_u_num,
+            bvh_out_v_num,
+        );
+    }
+    let Some(hit_vals) = hit_vals else {
         decline!("find_triangle_hit_values failed");
     };
 
-    // Determine loop exit(s): require a single exit block.
+    // Determine loop exit(s): support single-exit loops and 2-exit loops whose exits
+    // converge to a common post-dominator `join`.
     let mut loop_exits = HashSet::new();
     for &b in &loop_blocks {
         for s in p.blocks[b].exit.successors() {
@@ -616,14 +680,19 @@ fn match_region(
             }
         }
     }
-    if loop_exits.len() != 1 {
+    let (region_blocks, join) = if loop_exits.len() == 1 {
+        let exit_block = *loop_exits.iter().next()?;
+        let Some(res) = find_epilogue_and_join(p, &loop_blocks, exit_block) else {
+            decline!("find_epilogue_and_join failed");
+        };
+        res
+    } else if loop_exits.len() <= 4 {
+        let Some(res) = find_multi_exit_epilogue_and_join(p, &loop_blocks, &loop_exits) else {
+            decline!("loop_exits.len() = {} ({:?})", loop_exits.len(), loop_exits);
+        };
+        res
+    } else {
         decline!("loop_exits.len() = {} ({:?})", loop_exits.len(), loop_exits);
-    }
-    let exit_block = *loop_exits.iter().next()?;
-
-    // Trace the post-loop DXR hit-extraction epilogue starting at `exit_block`.
-    let Some((region_blocks, join)) = find_epilogue_and_join(p, &loop_blocks, exit_block) else {
-        decline!("find_epilogue_and_join failed");
     };
 
     // Verify single-entry & single-exit invariants on `region_blocks`.
@@ -638,8 +707,8 @@ fn match_region(
         }
     }
 
-    // Safety check: no structurised guard or phi_mask outside `region_blocks` may depend
-    // on a value defined inside `region_blocks`.
+    // Safety check: every structurised guard, branch exit, or phi_mask outside `region_blocks`
+    // that references a value defined inside `region_blocks` must be a classifiable `Atom::Lane`.
     let region_defs: HashSet<Value> = region_blocks
         .iter()
         .flat_map(|&b| {
@@ -651,12 +720,14 @@ fn match_region(
             )
         })
         .collect();
-    if external_mask_uses_region(p, st, &region_blocks, &region_defs) {
+    let Some(external_lane_bits) =
+        classify_external_masks(p, st, defs, &region_blocks, &region_defs, &hit_vals)
+    else {
         decline!(
             "external_mask_uses_region (hdr={header} join={join} blocks={})",
             region_blocks.len()
         );
-    }
+    };
 
     // Detect ray_flags and instance_mask from the loop body.
     let (ray_flags, instance_mask) = detect_ray_flags_and_mask(p, &loop_blocks);
@@ -793,7 +864,7 @@ fn match_region(
         }
     }
 
-    if join_phi_fields.is_empty() && direct_live_outs.is_empty() {
+    if join_phi_fields.is_empty() && direct_live_outs.is_empty() && external_lane_bits.is_empty() {
         decline!("no live outs");
     }
 
@@ -808,6 +879,7 @@ fn match_region(
         instance_mask,
         join_phi_fields,
         direct_live_outs,
+        external_lane_bits,
     })
 }
 
@@ -827,11 +899,22 @@ fn find_triangle_hit_values(
     u_num: Value,
     v_num: Value,
 ) -> Option<LoopHitValues> {
+    // Allow `denom`, `t_num`, `u_num`, `v_num` to pass through loop-internal copies/phis
+    // (e.g. a 2-level TLAS+BLAS loop where the inner BLAS outputs flow through a phi
+    // into the triangle-hit block).
+    let mut t_set = HashSet::from([t_num]);
+    let mut d_set = HashSet::from([denom]);
+    let mut u_set = HashSet::from([u_num]);
+    let mut v_set = HashSet::from([v_num]);
+    for set in [&mut t_set, &mut d_set, &mut u_set, &mut v_set] {
+        propagate_through_loop_copies(p, loop_blocks, set);
+    }
+
     // Find `v_rcp_f32 rcp, denom`.
     let mut rcp = None;
     for &b in loop_blocks {
         for inst in &p.blocks[b].insts {
-            if inst.name() == "v_rcp_f32" && inst.reads.iter().any(|&(_, v)| v == denom) {
+            if inst.name() == "v_rcp_f32" && inst.reads.iter().any(|&(_, v)| d_set.contains(&v)) {
                 rcp = inst.writes.first().map(|&(_, v)| v);
                 break;
             }
@@ -850,11 +933,11 @@ fn find_triangle_hit_values(
             if name == "v_mul_legacy_f32" || name == "v_mul_f32" {
                 let reads_rcp = inst.reads.iter().any(|&(_, v)| v == rcp);
                 if reads_rcp && let Some(&(_, dst)) = inst.writes.first() {
-                    if inst.reads.iter().any(|&(_, v)| v == t_num) {
+                    if inst.reads.iter().any(|&(_, v)| t_set.contains(&v)) {
                         hit_t.insert(dst);
-                    } else if inst.reads.iter().any(|&(_, v)| v == u_num) {
+                    } else if inst.reads.iter().any(|&(_, v)| u_set.contains(&v)) {
                         bary_u.insert(dst);
-                    } else if inst.reads.iter().any(|&(_, v)| v == v_num) {
+                    } else if inst.reads.iter().any(|&(_, v)| v_set.contains(&v)) {
                         bary_v.insert(dst);
                     }
                 }
@@ -999,46 +1082,198 @@ fn find_epilogue_and_join(
     Some((loop_blocks.clone(), exit_block))
 }
 
-fn external_mask_uses_region(
+/// For a multi-exit loop (e.g. a 2-level TLAS+BLAS loop with a normal exit and an
+/// early-hit exit), finds the closest common convergence block `join` reachable from
+/// every exit block via a small acyclic epilogue (<= 32 blocks, no re-entry into
+/// `loop_blocks`).
+fn find_multi_exit_epilogue_and_join(
+    p: &Program,
+    loop_blocks: &HashSet<usize>,
+    loop_exits: &HashSet<usize>,
+) -> Option<(HashSet<usize>, usize)> {
+    // BFS from each exit block up to 24 blocks to find candidate join blocks reachable
+    // from all exits.
+    let exits: Vec<usize> = loop_exits.iter().copied().collect();
+    let mut reach_sets: Vec<Vec<usize>> = Vec::with_capacity(exits.len());
+    for &ex in &exits {
+        let mut seen = HashSet::new();
+        let mut order = Vec::new();
+        let mut q = VecDeque::new();
+        seen.insert(ex);
+        order.push(ex);
+        q.push_back(ex);
+        while let Some(b) = q.pop_front() {
+            if order.len() > 32 {
+                break;
+            }
+            for s in p.blocks[b].exit.successors() {
+                if !loop_blocks.contains(&s) && seen.insert(s) {
+                    order.push(s);
+                    q.push_back(s);
+                }
+            }
+        }
+        reach_sets.push(order);
+    }
+    let first = reach_sets.first()?;
+    let others: Vec<HashSet<usize>> = reach_sets[1..]
+        .iter()
+        .map(|v| v.iter().copied().collect())
+        .collect();
+    for &cand_join in first {
+        if !others.iter().all(|s| s.contains(&cand_join)) {
+            continue;
+        }
+        // Verify all paths from all `exits` reach `cand_join` within <= 32 blocks
+        // without re-entering `loop_blocks` or terminating early.
+        let mut epilogue = HashSet::new();
+        let mut q = VecDeque::new();
+        for &ex in &exits {
+            if ex != cand_join && epilogue.insert(ex) {
+                q.push_back(ex);
+            }
+        }
+        let mut ok = true;
+        while let Some(b) = q.pop_front() {
+            if epilogue.len() > 32 || loop_blocks.contains(&b) {
+                ok = false;
+                break;
+            }
+            let succs = p.blocks[b].exit.successors();
+            if succs.is_empty() {
+                ok = false;
+                break;
+            }
+            for s in succs {
+                if s == cand_join {
+                    continue;
+                }
+                if loop_blocks.contains(&s) {
+                    ok = false;
+                    break;
+                }
+                if epilogue.insert(s) {
+                    q.push_back(s);
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            let mut region = loop_blocks.clone();
+            region.extend(epilogue);
+            return Some((region, cand_join));
+        }
+    }
+    None
+}
+
+fn classify_external_masks(
     p: &Program,
     st: &Structured,
+    defs: &HashMap<Value, Def>,
     region_blocks: &HashSet<usize>,
     region_defs: &HashSet<Value>,
-) -> bool {
-    let uses_region_bool = |b: crate::structure::Bool| {
-        st.bools.support(b).into_iter().any(|atom| match atom {
-            crate::structure::Atom::Lane(v)
-            | crate::structure::Atom::Uniform(v)
-            | crate::structure::Atom::Phi(v)
-            | crate::structure::Atom::Quad(v)
-            | crate::structure::Atom::Opaque(v) => region_defs.contains(&v),
-            crate::structure::Atom::Constant(_) => false,
-        })
+    hit_vals: &LoopHitValues,
+) -> Option<Vec<(Value, LaneField)>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut check = |bool_id: crate::structure::Bool| -> bool {
+        for atom in st.bools.support(bool_id) {
+            match atom {
+                crate::structure::Atom::Lane(v) => {
+                    if region_defs.contains(&v) && seen.insert(v) {
+                        let Some(lf) =
+                            classify_lane_out(p, defs, region_blocks, hit_vals, v)
+                        else {
+                            return false;
+                        };
+                        out.push((v, lf));
+                    }
+                }
+                crate::structure::Atom::Uniform(v)
+                | crate::structure::Atom::Phi(v)
+                | crate::structure::Atom::Quad(v)
+                | crate::structure::Atom::Opaque(v) => {
+                    if region_defs.contains(&v) {
+                        return false;
+                    }
+                }
+                crate::structure::Atom::Constant(_) => {}
+            }
+        }
+        true
     };
     for (b, blk) in p.blocks.iter().enumerate() {
         if region_blocks.contains(&b) {
             continue;
         }
-        if st.guards[b]
-            .iter()
-            .any(|&g| g.is_some_and(uses_region_bool))
-        {
-            return true;
+        for g in st.guards[b].iter().flatten() {
+            if !check(*g) {
+                return None;
+            }
         }
         if let crate::structure::LaneExit::Branch { when, .. } = st.exits[b]
-            && uses_region_bool(when)
+            && !check(when)
         {
-            return true;
+            return None;
         }
         for phi in &blk.phis {
-            if let Some(args) = st.phi_masks.get(&phi.value)
-                && args.iter().any(|&m| uses_region_bool(m))
-            {
-                return true;
+            if let Some(args) = st.phi_masks.get(&phi.value) {
+                for &m in args {
+                    if !check(m) {
+                        return None;
+                    }
+                }
             }
         }
     }
-    false
+    Some(out)
+}
+
+fn classify_lane_out(
+    p: &Program,
+    defs: &HashMap<Value, Def>,
+    region_blocks: &HashSet<usize>,
+    hit_vals: &LoopHitValues,
+    v: Value,
+) -> Option<LaneField> {
+    let Def::Inst(b, idx) = *defs.get(&v)? else {
+        return None;
+    };
+    let inst = &p.blocks[b].insts[idx];
+    let name = inst.name();
+    let Fields::Valu(val) = &inst.fields else {
+        return None;
+    };
+    let (c, sv) = match (
+        val.src.first().and_then(|&op| const_u32(op)),
+        val.src.get(1).and_then(|&op| const_u32(op)),
+        val.src.first().and_then(|&op| read_operand(inst, op)),
+        val.src.get(1).and_then(|&op| read_operand(inst, op)),
+    ) {
+        (Some(c), None, None, Some(sv)) | (None, Some(c), Some(sv), None) => (c, sv),
+        _ => return None,
+    };
+    let field = classify_live_out(p, defs, region_blocks, hit_vals, &[sv], 8)?;
+    match (name, field) {
+        ("v_cmp_eq_u32", HitField::Const(k)) => Some(LaneField::Const(c == k)),
+        ("v_cmp_ne_u32", HitField::Const(k)) => Some(LaneField::Const(c != k)),
+        ("v_cmp_ne_u32", HitField::Status { hit_val, miss_val }) if c == miss_val && hit_val != miss_val => {
+            Some(LaneField::Hit)
+        }
+        ("v_cmp_eq_u32", HitField::Status { hit_val, miss_val }) if c == hit_val && hit_val != miss_val => {
+            Some(LaneField::Hit)
+        }
+        ("v_cmp_eq_u32", HitField::Status { hit_val, miss_val }) if c == miss_val && hit_val != miss_val => {
+            Some(LaneField::Miss)
+        }
+        ("v_cmp_ne_u32", HitField::Status { hit_val, miss_val }) if c == hit_val && hit_val != miss_val => {
+            Some(LaneField::Miss)
+        }
+        _ => None,
+    }
 }
 
 fn collect_external_reads(
@@ -1227,6 +1462,50 @@ fn classify_live_out(
     args: &[Value],
     depth: u8,
 ) -> Option<HitField> {
+    let mut visited = HashSet::new();
+    classify_live_out_rec(p, defs, region_blocks, hit_vals, args, depth, &mut visited)
+}
+
+fn merge_hit_fields(a: HitField, b: HitField) -> Option<HitField> {
+    if a == b {
+        return Some(a);
+    }
+    match (a, b) {
+        (HitField::Const(0), HitField::Const(1)) | (HitField::Const(1), HitField::Const(0)) => {
+            Some(HitField::Status {
+                hit_val: 1,
+                miss_val: 0,
+            })
+        }
+        (HitField::Const(c), other) | (other, HitField::Const(c)) => {
+            Some(override_miss(other, Some(c)))
+        }
+        (
+            HitField::RayT {
+                tmin_bias_bits: b1,
+                miss_bits: m1,
+            },
+            HitField::RayT {
+                tmin_bias_bits: b2,
+                miss_bits: m2,
+            },
+        ) if b1 == b2 => Some(HitField::RayT {
+            tmin_bias_bits: b1,
+            miss_bits: m1.or(m2),
+        }),
+        _ => None,
+    }
+}
+
+fn classify_live_out_rec(
+    p: &Program,
+    defs: &HashMap<Value, Def>,
+    region_blocks: &HashSet<usize>,
+    hit_vals: &LoopHitValues,
+    args: &[Value],
+    depth: u8,
+    visited: &mut HashSet<Value>,
+) -> Option<HitField> {
     if depth == 0 {
         return None;
     }
@@ -1239,7 +1518,7 @@ fn classify_live_out(
     for &v in args {
         if let Some(c) = eval_const(p, defs, v) {
             const_vals.push(c);
-        } else if !hit_vals_vec.contains(&v) {
+        } else if !visited.contains(&v) && !hit_vals_vec.contains(&v) {
             hit_vals_vec.push(v);
         }
     }
@@ -1267,20 +1546,19 @@ fn classify_live_out(
     }
 
     // If there are multiple distinct non-constant incoming values (e.g. a diamond inside
-    // the epilogue where both branches produce the same HitField, or one branch is a
-    // pre-loop miss value), classify each and merge if compatible.
+    // the epilogue where one branch is a loop-carried pre-loop init and the other is a
+    // hit update), classify each and merge compatible fields.
     if hit_vals_vec.len() > 1 {
         let mut classified: Option<HitField> = None;
         for &hv in &hit_vals_vec {
-            let Some(f) = classify_live_out(p, defs, region_blocks, hit_vals, &[hv], depth - 1)
+            let Some(f) =
+                classify_live_out_rec(p, defs, region_blocks, hit_vals, &[hv], depth - 1, visited)
             else {
                 continue;
             };
             let f = override_miss(f, miss_const);
             if let Some(prev) = classified {
-                if prev != f {
-                    return None;
-                }
+                classified = Some(merge_hit_fields(prev, f)?);
             } else {
                 classified = Some(f);
             }
@@ -1289,10 +1567,13 @@ fn classify_live_out(
     }
 
     let v = *hit_vals_vec.first()?;
+    if !visited.insert(v) {
+        return None;
+    }
 
-    // If `v` is a Phi inside `region_blocks`, expand its non-self incoming args recursively
-    // so internal status phis (`[0, 1]`), pre-loop miss defaults, and nested epilogue phis
-    // are all handled uniformly.
+    // If `v` is a Phi inside `region_blocks`, expand its non-visited incoming args recursively
+    // so loop-carried phis, internal status phis (`[0, 1]`), pre-loop miss defaults, and nested
+    // epilogue phis are all handled uniformly without cycling.
     if let Some(&Def::Phi(pb, pidx)) = defs.get(&v)
         && region_blocks.contains(&pb)
     {
@@ -1301,13 +1582,20 @@ fn classify_live_out(
             .args
             .iter()
             .copied()
-            .filter(|&a| a != v)
+            .filter(|a| !visited.contains(a))
             .collect();
         sub_args.sort_by_key(|a| a.0);
         sub_args.dedup();
         if !sub_args.is_empty()
-            && let Some(f) =
-                classify_live_out(p, defs, region_blocks, hit_vals, &sub_args, depth - 1)
+            && let Some(f) = classify_live_out_rec(
+                p,
+                defs,
+                region_blocks,
+                hit_vals,
+                &sub_args,
+                depth - 1,
+                visited,
+            )
         {
             return Some(override_miss(f, miss_const));
         }
@@ -1378,8 +1666,32 @@ fn classify_live_out(
                     miss_bits: miss_u32,
                 });
             }
-            return classify_live_out(p, defs, region_blocks, hit_vals, &[src], depth - 1)
-                .map(|f| override_miss(f, miss_u32));
+            return classify_live_out_rec(
+                p,
+                defs,
+                region_blocks,
+                hit_vals,
+                &[src],
+                depth - 1,
+                visited,
+            )
+            .map(|f| override_miss(f, miss_u32));
+        }
+        // `v_min_f32 dst, prev_t, hit_t` -> `RayT` (closest-hit t accumulation).
+        "v_min_f32" => {
+            let Fields::Valu(val) = &inst.fields else {
+                return None;
+            };
+            let s0 = val.src.first().and_then(|&op| read_operand(inst, op));
+            let s1 = val.src.get(1).and_then(|&op| read_operand(inst, op));
+            if s0.is_some_and(|sv| hit_vals.hit_t.contains(&sv))
+                || s1.is_some_and(|sv| hit_vals.hit_t.contains(&sv))
+            {
+                return Some(HitField::RayT {
+                    tmin_bias_bits: None,
+                    miss_bits: miss_u32,
+                });
+            }
         }
         // `v_add_f32 v39, lit(tmin), hit_t` -> `RayT` with `tmin_bias`.
         "v_add_f32" => {
@@ -1431,11 +1743,25 @@ fn classify_live_out(
                 if is_other_lt_hit_t(p, defs, hit_vals, cv) {
                     return Some(HitField::Const(c0));
                 }
+                // `v_cndmask_b32 dst, 2, 1, vcc` (committed triangle=1 vs procedural=2):
+                // Under `RAY_FLAG_FORCE_OPAQUE`, every committed hit is a triangle (`1`).
+                if (c0 == 2 && c1 == 1) || (c0 == 1 && c1 == 2) {
+                    return Some(HitField::Status {
+                        hit_val: 1,
+                        miss_val: 0,
+                    });
+                }
             }
             if let (Some(c0), Some(v1)) = (s0_c, s1_v) {
-                if let Some(f) =
-                    classify_live_out(p, defs, region_blocks, hit_vals, &[v1], depth - 1)
-                {
+                if let Some(f) = classify_live_out_rec(
+                    p,
+                    defs,
+                    region_blocks,
+                    hit_vals,
+                    &[v1],
+                    depth - 1,
+                    visited,
+                ) {
                     return Some(override_miss(f, Some(miss_u32.unwrap_or(c0))));
                 }
                 // `v_cndmask_b32 dst, c0, proc_data, (v_other_t < hit_t)`:
@@ -1448,10 +1774,48 @@ fn classify_live_out(
                 }
             }
             if let (Some(v0), Some(c1)) = (s0_v, s1_c)
-                && let Some(f) =
-                    classify_live_out(p, defs, region_blocks, hit_vals, &[v0], depth - 1)
+                && let Some(f) = classify_live_out_rec(
+                    p,
+                    defs,
+                    region_blocks,
+                    hit_vals,
+                    &[v0],
+                    depth - 1,
+                    visited,
+                )
             {
                 return Some(override_miss(f, Some(miss_u32.unwrap_or(c1))));
+            }
+            // Loop-carried conditional update: `v_cndmask_b32 dst, prev_acc, new_hit_val, cond`
+            // where `prev_acc` is already in `visited` (the loop-carried phi) or resolves to a
+            // miss constant, and `new_hit_val` classifies as a `HitField`.
+            if let (Some(v0), Some(v1)) = (s0_v, s1_v) {
+                if visited.contains(&v0)
+                    && let Some(f) = classify_live_out_rec(
+                        p,
+                        defs,
+                        region_blocks,
+                        hit_vals,
+                        &[v1],
+                        depth - 1,
+                        visited,
+                    )
+                {
+                    return Some(override_miss(f, miss_u32));
+                }
+                if visited.contains(&v1)
+                    && let Some(f) = classify_live_out_rec(
+                        p,
+                        defs,
+                        region_blocks,
+                        hit_vals,
+                        &[v0],
+                        depth - 1,
+                        visited,
+                    )
+                {
+                    return Some(override_miss(f, miss_u32));
+                }
             }
         }
         // `v_lshrrev_b32 v11, 8, global_load_dword(tri_node | 48)` -> `GeometryIndex`.
@@ -1513,8 +1877,10 @@ fn classify_live_out(
             };
             let v0 = val.src.first().and_then(|&op| read_operand(inst, op))?;
             let v1 = val.src.get(1).and_then(|&op| read_operand(inst, op))?;
-            let f0 = classify_live_out(p, defs, region_blocks, hit_vals, &[v0], depth - 1)?;
-            let f1 = classify_live_out(p, defs, region_blocks, hit_vals, &[v1], depth - 1)?;
+            let f0 =
+                classify_live_out_rec(p, defs, region_blocks, hit_vals, &[v0], depth - 1, visited)?;
+            let f1 =
+                classify_live_out_rec(p, defs, region_blocks, hit_vals, &[v1], depth - 1, visited)?;
             match (f0, f1) {
                 (HitField::GeometryIndex { .. }, HitField::InstanceContribution { mask, .. })
                 | (HitField::InstanceContribution { mask, .. }, HitField::GeometryIndex { .. }) => {
@@ -1887,6 +2253,18 @@ impl<'a> Lower<'a> {
         for &(val, field) in &region.direct_live_outs {
             let v = self.emit_hit_field(rq_done, rq, hit, tmax_i, field, &mut bary_cache);
             self.vals.insert(val, Val::I32(v));
+        }
+        // Synthesize per-lane `i1` masks (`Atom::Lane(v)`) referenced outside the region.
+        for &(val, lf) in &region.external_lane_bits {
+            let bit = match lf {
+                LaneField::Hit => hit,
+                LaneField::Miss => {
+                    let t = self.s.m.bool(true);
+                    self.s.m.bin(rq_done, Bin::Xor, hit, t)
+                }
+                LaneField::Const(b) => self.s.m.bool(b),
+            };
+            self.lane_bits.insert(val, bit);
         }
 
         // Branch from `rq_done` straight to `region.join`.
