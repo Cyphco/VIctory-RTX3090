@@ -1178,3 +1178,47 @@ impl Shader {
         Some(self.m.md_node(list))
     }
 }
+
+/// Emits a minimal `[1, 1, 1]` DXR 1.1 `RayQuery` compute shader that traces
+/// a ray from `(0, 0, 0)` along `(0, 0, 1)` against [`SLOT_TLAS`] (`t251`,
+/// space 1) and writes `[status, t_bits, geom_idx, prim_idx]` to root UAV
+/// `u0` (space 1) at byte offset 0.
+pub fn ray_query_smoke_dxil() -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let b = s.entry;
+    let rq = s.ray_query(b, 1 | 4); // FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH
+    let flags = s.m.i32(0);
+    let mask = s.m.i32(0xff);
+    let zero = s.m.f32(0.0f32.to_bits());
+    let one = s.m.f32(1.0f32.to_bits());
+    let far = s.m.f32(1000.0f32.to_bits());
+    s.trace_ray_inline(b, rq, flags, mask, [zero, zero, zero], zero, [zero, zero, one], far);
+    let (lp, done) = (s.m.new_block(), s.m.new_block());
+    s.m.terminate(b, super::bitcode::Term::Br(lp));
+    let more = s.ray_query_proceed(lp, rq);
+    s.m.terminate(lp, super::bitcode::Term::CondBr(more, lp, done));
+
+    let status = s.ray_query_committed_status(done, rq);
+    let t = s.ray_query_committed_t(done, rq);
+    let t_bits = s.m.cast(done, super::bitcode::Cast::Bitcast, t, s.t.i32);
+    let geom = s.ray_query_committed_geometry_index(done, rq);
+    let prim = s.ray_query_committed_primitive_index(done, rq);
+
+    let out = s.root_uav_handle(0);
+    let off = s.m.i32(0);
+    let iu = s.m.undef(s.t.i32);
+    let wmask = s.m.i8(0xf);
+    let align = s.m.i32(4);
+    let void = s.t.void;
+    s.op(
+        done,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        void,
+        140,
+        &[out, off, iu, status, t_bits, geom, prim, wmask, align],
+    );
+    s.m.terminate(done, super::bitcode::Term::Ret);
+    s.finish()
+}

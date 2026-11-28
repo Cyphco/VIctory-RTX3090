@@ -559,7 +559,9 @@ fn build_one(
     }
     match b {
         Build::Bottom { .. } => {
-            BUILT_BOTTOM.fetch_add(1, Ordering::Relaxed);
+            if BUILT_BOTTOM.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!(dest = format_args!("{dest:#x}"), result_size, "native bvh: first BLAS built");
+            }
         }
         Build::Top { count, .. } => {
             let n = u64::from(*count);
@@ -574,7 +576,9 @@ fn build_one(
                     LATEST_TLAS_VA.store(desc.DestAccelerationStructureData, Ordering::Release);
                 }
             }
-            BUILT_TOP.fetch_add(1, Ordering::Relaxed);
+            if BUILT_TOP.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!(dest = format_args!("{dest:#x}"), instances = n, va = format_args!("{:#x}", desc.DestAccelerationStructureData), "native bvh: first TLAS built");
+            }
         }
     }
 }

@@ -25,7 +25,7 @@ set "VICTORY_PRELOAD_JOBS=16"
 set "ARGS=--res 1440 --dlss quality --fg-type auto --fps 155"
 set "ARGS=!ARGS! --set VICTORY_FULLSCREEN=1 --set VICTORY_REFLEX=boost --set VICTORY_TEARING=1 --set VICTORY_CARD_AWAKE=0"
 set "ARGS=!ARGS! --set VICTORY_PIPELINE_SAMPLER_TABLE=1"
-set "ARGS=!ARGS! --set VICTORY_RT_NATIVE=1 --set VICTORY_MEMORY_CARD_MB=8192 --set VICTORY_MEMORY_FAULT_PAGES=40000"
+set "ARGS=!ARGS! --set VICTORY_RT_NATIVE=1 --set VICTORY_NATIVE_BVH=1 --set VICTORY_NATIVE_RAYS=1 --set VICTORY_MEMORY_CARD_MB=8192 --set VICTORY_MEMORY_FAULT_PAGES=40000"
 
 echo ============================================================
 echo   VIctory-NVIDIA-Combined  [RTX 3090 DXR 1.1 RayQuery]

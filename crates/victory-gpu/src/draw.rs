@@ -2127,6 +2127,10 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_TLAS {
                         // Ours: the most recently built native DXR 1.1 host TLAS.
                         if let Some(va) = crate::native_rt::latest_tlas_va() {
+                            static FIRST_BIND: std::sync::Once = std::sync::Once::new();
+                            FIRST_BIND.call_once(|| {
+                                tracing::info!(param, compute, va = format_args!("{va:#x}"), "native RayQuery: first SLOT_TLAS root SRV bound");
+                            });
                             // SAFETY: an open list; live host TLAS GPU VA.
                             unsafe {
                                 if compute {
