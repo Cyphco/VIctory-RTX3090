@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# Tuned for Intel Core Ultra 7 270K Plus (x86-64-v3: AVX2, FMA, BMI2, POPCNT, LZCNT).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
