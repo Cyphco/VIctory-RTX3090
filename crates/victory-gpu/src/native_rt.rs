@@ -89,6 +89,10 @@ struct Structure {
     built: bool,
     updatable: bool,
     shape: u64,
+    /// First frame the current buffer/topology was built in; a refit is only
+    /// allowed once `frame >= init_frame + 2` so out-of-order thin workers
+    /// never issue `PERFORM_UPDATE` against an uninitialized/reshaped buffer.
+    init_frame: u64,
 }
 
 /// Structures neither built nor named by a top level for this many frames
@@ -288,12 +292,20 @@ fn remap_vertex_format(format: u32, stride: u64) -> u32 {
     }
 }
 
-/// Whether DXR takes `format` as a vertex position format (Tier 1.0 + Tier 1.1).
-fn vertex_format_ok(format: u32, tier_1_1: bool) -> bool {
+/// Minimum vertex stride and required component alignment (in bytes) for DXR
+/// triangle vertex position formats (Tier 1.0 + Tier 1.1).
+fn vertex_format_layout(format: u32, tier_1_1: bool) -> Option<(u64, u64)> {
     match format {
-        6 | 10 | 13 | 16 | 34 | 37 => true,
-        11 | 24 | 28 | 31 | 35 | 49 | 51 => tier_1_1,
-        _ => false,
+        6 => Some((12, 4)),
+        16 => Some((8, 4)),
+        10 | 13 => Some((8, 2)),
+        34 | 37 => Some((4, 2)),
+        11 => tier_1_1.then_some((8, 2)),
+        35 => tier_1_1.then_some((4, 2)),
+        24 => tier_1_1.then_some((4, 4)),
+        28 | 31 => tier_1_1.then_some((4, 1)),
+        49 | 51 => tier_1_1.then_some((2, 1)),
+        _ => None,
     }
 }
 
@@ -302,12 +314,21 @@ fn geometry_ok(g: &Triangles, tier_1_1: bool) -> bool {
     let indices_ok = if g.index_buffer == 0 {
         g.vertex_count % 3 == 0
     } else {
-        index_size(g.index_format) != 0 && g.index_count % 3 == 0
+        let isz = index_size(g.index_format);
+        isz != 0 && g.index_count % 3 == 0 && g.index_buffer.is_multiple_of(isz)
+    };
+    let Some((min_stride, align)) =
+        vertex_format_layout(remap_vertex_format(g.vertex_format, g.stride), tier_1_1)
+    else {
+        return false;
     };
     indices_ok
-        && vertex_format_ok(remap_vertex_format(g.vertex_format, g.stride), tier_1_1)
-        && g.stride > 0
+        && (g.transform == 0 || g.transform.is_multiple_of(16))
+        && g.vertex_buffer != 0
+        && g.vertex_buffer.is_multiple_of(align)
+        && g.stride >= min_stride
         && g.stride <= 4096
+        && g.stride.is_multiple_of(align)
         && g.vertex_count <= (1 << 24)
         && g.index_count <= (1 << 25)
 }
@@ -337,6 +358,7 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         built: src.built,
         updatable: src.updatable,
         shape: src.shape,
+        init_frame: src.init_frame,
     };
     store.by_title.insert(dest, alias);
     ALIASED.fetch_add(1, Ordering::Relaxed);
@@ -501,6 +523,8 @@ pub fn build(list: *const Object, builds: &[Build]) {
                 });
             }
             let mut batch = batch::on().then(batch::Batch::default);
+            // Flush prior compute UAV writes (skinning, hair VB/IB, transforms) before BVH reads.
+            barrier_all(&l4);
             for b in &builds {
                 build_one(
                     device,
@@ -563,7 +587,7 @@ fn build_one(
     if update {
         UPDATES_ASKED.fetch_add(1, Ordering::Relaxed);
     }
-    let refit = update && refit::on() && refit_planned(store, b, source_title, shape);
+    let refit = update && refit::on() && refit_planned(store, b, source_title, shape, frame);
     // A bottom level built from the same inputs, not one that moves: kept.
     let mut sig = 0;
     if let Build::Bottom {
@@ -782,6 +806,7 @@ fn build_one(
             built: false,
             updatable: false,
             shape: 0,
+            init_frame: frame,
         };
         if let Some(old) = store.by_title.insert(dest, fresh) {
             // The list may still read the old one: it holds it until done.
@@ -792,13 +817,21 @@ fn build_one(
         st.sig = sig;
         st.used = frame;
     }
+    let Some(dest_va) = store
+        .by_title
+        .get(&dest)
+        // SAFETY: live buffer just inserted or kept in store.
+        .map(|s| unsafe { s.buffer.GetGPUVirtualAddress() })
+    else {
+        return;
+    };
     let top = matches!(b, Build::Top { .. });
     let mut scratch_at = 0;
     let mut scratch_want = scratch_size;
     if let Some(batch) = batch.as_deref_mut() {
         let arena = store.scratch.as_ref().map_or(0, |s| s.size);
-        let reads = if refit { source_title } else { 0 };
-        if batch.must_flush(top, dest, reads, scratch_size, arena) {
+        let reads = if refit { source_va } else { 0 };
+        if batch.must_flush(top, dest_va, reads, scratch_size, arena) {
             barrier_all(l4);
             batch.flushed();
         }
@@ -827,6 +860,7 @@ fn build_one(
             built: false,
             updatable: false,
             shape: 0,
+            init_frame: 0,
         };
         if let Some(old) = store.scratch.replace(fresh) {
             host.keep(&old.buffer);
@@ -836,12 +870,12 @@ fn build_one(
         return;
     };
     if let Some(batch) = batch.as_deref_mut() {
-        scratch_at = batch.take(top, dest, scratch_size);
+        scratch_at = batch.take(top, dest_va, scratch_size);
     }
     // SAFETY: live buffers.
     let desc = unsafe {
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-            DestAccelerationStructureData: result.buffer.GetGPUVirtualAddress(),
+            DestAccelerationStructureData: dest_va,
             Inputs: inputs,
             SourceAccelerationStructureData: source_va,
             ScratchAccelerationStructureData: scratch.buffer.GetGPUVirtualAddress() + scratch_at,
@@ -875,6 +909,9 @@ fn build_one(
         host.keep(&upload);
     }
     if let Some(st) = store.by_title.get_mut(&dest) {
+        if !refit && (!st.built || st.shape != shape) {
+            st.init_frame = frame;
+        }
         st.built = true;
         st.updatable = refit::host_flags(title_flags, refit, top) & refit::ALLOW_UPDATE != 0;
         st.shape = shape;
@@ -918,7 +955,7 @@ fn build_one(
     }
 }
 
-fn refit_planned(store: &Store, b: &Build, source_title: u64, shape: u64) -> bool {
+fn refit_planned(store: &Store, b: &Build, source_title: u64, shape: u64, frame: u64) -> bool {
     let dest = match b {
         Build::Bottom { dest, .. } | Build::Top { dest, .. } => *dest,
     };
@@ -926,7 +963,7 @@ fn refit_planned(store: &Store, b: &Build, source_title: u64, shape: u64) -> boo
         updatable: s.updatable,
         shape: s.shape,
         size: s.size,
-        built: s.built,
+        built: s.built && frame >= s.init_frame.saturating_add(2),
     });
     let Err(why) = refit::plan(source, shape, source_title == dest) else {
         return true;
@@ -1147,6 +1184,88 @@ mod tests {
             false
         ));
         assert_eq!(remap_index_format(39), 42);
+    }
+
+    #[test]
+    fn dxr_alignment_and_stride_rules_are_enforced() {
+        assert!(geometry_ok(&tri(0x200), true));
+        // Unaligned 16-bit and 32-bit index buffers are rejected.
+        assert!(!geometry_ok(
+            &Triangles {
+                index_buffer: 0x101,
+                ..tri(0x200)
+            },
+            true
+        ));
+        assert!(geometry_ok(
+            &Triangles {
+                index_buffer: 0x102,
+                index_format: 57,
+                ..tri(0x200)
+            },
+            true
+        ));
+        assert!(!geometry_ok(
+            &Triangles {
+                index_buffer: 0x102,
+                index_format: 42,
+                ..tri(0x200)
+            },
+            true
+        ));
+        // Zero or unaligned vertex buffer is rejected.
+        assert!(!geometry_ok(&tri(0), true));
+        assert!(!geometry_ok(&tri(0x202), true));
+        // Stride smaller than vertex format minimum or misaligned to component is rejected.
+        assert!(!geometry_ok(
+            &Triangles {
+                stride: 8,
+                ..tri(0x200)
+            },
+            true
+        ));
+        assert!(!geometry_ok(
+            &Triangles {
+                stride: 14,
+                ..tri(0x200)
+            },
+            true
+        ));
+        // Non-zero transform must be 16-byte aligned.
+        assert!(!geometry_ok(
+            &Triangles {
+                transform: 0x108,
+                ..tri(0x200)
+            },
+            true
+        ));
+        assert!(geometry_ok(
+            &Triangles {
+                transform: 0x110,
+                ..tri(0x200)
+            },
+            true
+        ));
+    }
+
+    #[test]
+    fn refit_readiness_waits_two_frames() {
+        let shape = refit::top_shape(0x1, 4);
+        let not_ready = refit::Source {
+            updatable: true,
+            shape,
+            size: 4096,
+            built: false,
+        };
+        assert_eq!(
+            refit::plan(Some(not_ready), shape, true),
+            Err(refit::Refused::NotUpdatable)
+        );
+        let ready = refit::Source {
+            built: true,
+            ..not_ready
+        };
+        assert_eq!(refit::plan(Some(ready), shape, true), Ok(()));
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub(super) const ARENA_MIN: u64 = 32 << 20;
 pub(super) struct Batch {
     /// The arena bytes they took.
     offset: u64,
-    /// Their destinations (title addresses).
+    /// Their destinations (host GPU virtual addresses).
     pending: Vec<u64>,
     /// One of them is a bottom level.
     bottoms: bool,
