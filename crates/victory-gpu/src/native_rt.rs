@@ -904,7 +904,7 @@ fn build_one(
         return;
     };
     if let Some(batch) = batch.as_deref_mut() {
-        scratch_at = batch.take(top, dest_va, scratch_size);
+        scratch_at = batch.take(top, dest_va, if refit { source_va } else { 0 }, scratch_size);
     }
     // SAFETY: live buffers.
     let desc = unsafe {

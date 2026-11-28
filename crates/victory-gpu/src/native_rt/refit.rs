@@ -22,8 +22,10 @@ pub(super) const ALLOW_UPDATE: u32 = 0x1;
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION`.
 const ALLOW_COMPACTION: u32 = 0x2;
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE`.
+#[cfg(test)]
 const PREFER_FAST_TRACE: u32 = 0x4;
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD`.
+#[cfg(test)]
 const PREFER_FAST_BUILD: u32 = 0x8;
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE`.
 pub(super) const PERFORM_UPDATE: u32 = 0x20;
@@ -79,17 +81,18 @@ pub(super) fn top_shape(title_flags: u32, count: u32) -> u64 {
 /// for a refit). With the switch on, a structure the title updates is built
 /// with `ALLOW_UPDATE` even when the request named only `PERFORM_UPDATE`, so
 /// that the next update can be a refit.
-pub(super) fn host_flags(title_flags: u32, refit: bool, is_top: bool) -> u32 {
+pub(super) fn host_flags(title_flags: u32, refit: bool, _is_top: bool) -> u32 {
     // Host structures are never compacted (`copy()` aliases the source buffer),
     // so strip `ALLOW_COMPACTION` alongside any update-only bits.
+    // Preserve the title's own PREFER_FAST_BUILD / PREFER_FAST_TRACE choice:
+    // overriding PREFER_FAST_BUILD (0x8) to PREFER_FAST_TRACE (0x4) on large
+    // multi-geometry streaming BLASes causes >2 s NVIDIA DXR SAH build hangs
+    // (DXGI_ERROR_DEVICE_HUNG 0x887A0006, no page fault).
     let base = title_flags & 0x1f & !ALLOW_COMPACTION;
     if refit {
         base | ALLOW_UPDATE | PERFORM_UPDATE
     } else if on() && asked(title_flags) {
         base | ALLOW_UPDATE
-    } else if !is_top && (title_flags & ALLOW_UPDATE == 0) && !asked(title_flags) {
-        // Static non-updatable BLASes are built once and traced many times.
-        (base & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
     } else {
         base
     }
@@ -177,10 +180,14 @@ mod tests {
     }
 
     #[test]
-    fn static_builds_upgrade_to_fast_trace() {
-        assert_eq!(host_flags(0, false, false), PREFER_FAST_TRACE);
+    fn static_builds_preserve_title_flags() {
+        assert_eq!(host_flags(0, false, false), 0);
         assert_eq!(
             host_flags(PREFER_FAST_BUILD, false, false),
+            PREFER_FAST_BUILD
+        );
+        assert_eq!(
+            host_flags(PREFER_FAST_TRACE, false, false),
             PREFER_FAST_TRACE
         );
         assert_eq!(
@@ -203,6 +210,10 @@ mod tests {
         // ALLOW_COMPACTION is stripped on both static builds and refits.
         assert_eq!(
             host_flags(ALLOW_COMPACTION | PREFER_FAST_BUILD, false, false),
+            PREFER_FAST_BUILD
+        );
+        assert_eq!(
+            host_flags(ALLOW_COMPACTION | PREFER_FAST_TRACE, false, false),
             PREFER_FAST_TRACE
         );
         assert_eq!(
