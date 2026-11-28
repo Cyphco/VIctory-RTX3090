@@ -874,14 +874,20 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
         s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
     }
-    // Where the menu saves, and how it starts the title again (`--set` is not carried over).
+    // Where the menu saves, and how it starts the title again (carrying `--set` overrides over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    let mut restart_args = format!(
+        "play {}{}",
+        quoted(&exe),
+        if o.no_framegen_ready { " --no-framegen-ready" } else { "" }
+    );
+    for item in &o.more {
+        let kv = item.replace('\'', "''");
+        restart_args.push_str(&format!(" --set '{kv}'"));
+    }
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
     s.insert("VICTORY_MENU_PLAY".to_owned(), program.to_string_lossy().into_owned());
-    s.insert(
-        "VICTORY_MENU_ARGS".to_owned(),
-        format!("play {}{}", quoted(&exe), if o.no_framegen_ready { " --no-framegen-ready" } else { "" }),
-    );
+    s.insert("VICTORY_MENU_ARGS".to_owned(), restart_args);
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
     let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
