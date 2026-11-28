@@ -6748,7 +6748,7 @@ pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow
                 tracing::warn!(
                     start = format_args!("{start:#x}"),
                     mb = len >> 20,
-                    asked_so_far_mb = USED.load(Ordering::Relaxed) >> 20,
+                    asked_so_far_mb = ARENA_CARD_BYTES.load(Ordering::Relaxed) >> 20,
                     most_mb = most >> 20,
                     card_has_room = room,
                     spilled = n + 1,
