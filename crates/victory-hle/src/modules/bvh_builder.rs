@@ -565,6 +565,10 @@ extern "system" fn copy_structure(this: *mut c_void, list: *mut c_void, dest: u6
     // slot its build named (`SIZE_SLOTS`); the GPU side reads it there.
     let slot = SIZE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&source).copied().unwrap_or(0);
     let sized = victory_gpu::structure_copied(dest, source, slot);
+    #[cfg(windows)]
+    if mode >= 0 {
+        victory_gpu::native_rt::copy(dest, source, mode as u32);
+    }
     if traced() && COUNTS.ever[COPY].load(Relaxed) <= 64 {
         tracing::info!(
             dest = format_args!("{dest:#x}"),
@@ -632,18 +636,6 @@ extern "system" fn rehydrate_batched(
             dwords(peek(descs.cast(), shown * size_of::<BuildDesc>())),
             dwords(peek(more.cast(), shown * 8))
         );
-    }
-    #[cfg(windows)]
-    if victory_gpu::native_rt::on() && !descs.is_null() {
-        let builds: Vec<_> = (0..count.min(BATCH_MOST) as usize)
-            .filter_map(|n| {
-                // SAFETY: `count` descriptions at `descs`.
-                let d = unsafe { descs.add(n).read_unaligned() };
-                // SAFETY: `d` holds the title's D3D12 build inputs.
-                unsafe { parse_native_build(&d) }
-            })
-            .collect();
-        victory_gpu::native_rt::build(list.cast_const().cast(), &builds);
     }
     let started = Instant::now();
     // SAFETY: the title's own function, with the title's arguments.

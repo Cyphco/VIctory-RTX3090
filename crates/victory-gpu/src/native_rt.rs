@@ -134,11 +134,84 @@ fn signature(flags: u32, geometries: &[Triangles]) -> u64 {
     h.finish() | 1
 }
 
+fn index_size(format: u32) -> u64 {
+    match format {
+        57 => 2, // R16_UINT
+        42 => 4, // R32_UINT
+        _ => 0,
+    }
+}
+
+/// Whether DXR takes `format` as a vertex position format (Tier 1.0 + Tier 1.1).
+fn vertex_format_ok(format: u32, tier_1_1: bool) -> bool {
+    match format {
+        6 | 10 | 13 | 16 | 34 | 37 => true,
+        11 | 24 | 28 | 31 | 35 | 49 | 51 => tier_1_1,
+        _ => false,
+    }
+}
+
+/// Whether a triangle geometry is valid for host DXR (prevents device hang/removal).
+fn geometry_ok(g: &Triangles, tier_1_1: bool) -> bool {
+    let indices_ok = if g.index_buffer == 0 {
+        g.vertex_count > 0 && g.vertex_count % 3 == 0
+    } else {
+        index_size(g.index_format) != 0 && g.index_count > 0 && g.index_count % 3 == 0
+    };
+    indices_ok
+        && vertex_format_ok(g.vertex_format, tier_1_1)
+        && g.stride > 0
+        && g.stride <= 4096
+        && g.vertex_count <= (1 << 24)
+        && g.index_count <= (1 << 25)
+}
+
+fn tier(device: &ID3D12Device) -> i32 {
+    static TIER: OnceLock<i32> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: plain D3D12 feature query.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() as u32,
+            )
+        };
+        let t = if asked.is_ok() { o.RaytracingTier.0 } else { 0 };
+        tracing::info!(tier = t, "native bvh: host ray-tracing tier");
+        t
+    })
+}
+
+/// Aliases a cloned or compacted structure (`dest` -> host buffer of `source`).
+pub fn copy(dest: u64, source: u64, mode: u32) {
+    if !on() || mode > 1 || dest == source {
+        return;
+    }
+    let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = store.as_mut() else { return };
+    let Some(src) = store.by_title.get(&source) else {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let alias = Structure {
+        buffer: src.buffer.clone(),
+        size: 0,
+        sig: src.sig,
+        used: crate::frame::current(),
+    };
+    store.by_title.insert(dest, alias);
+}
+
 /// A host GPU address for the title address `address` with `len` bytes
 /// behind it, its host copy brought up to date before the list runs.
 fn host_address(list: &crate::host::HostList, address: u64, len: u64) -> Option<u64> {
     if address == 0 {
         return Some(0);
+    }
+    if len > (256 << 20) {
+        return None;
     }
     let shadow = crate::shadow::find_any(address, len.max(1))?;
     shadow.refresh(list, address, len.max(1));
@@ -278,19 +351,23 @@ fn build_one(
     // The inputs, with host addresses.
     let mut geometry = Vec::new();
     let mut instance_upload: Option<ID3D12Resource> = None;
+    let tier_1_1 = tier(device) >= 11;
     let (dest, inputs) = match b {
         Build::Bottom {
             dest,
             flags: f,
             geometries,
         } => {
+            if geometries.is_empty() {
+                SKIPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             for g in geometries {
-                let index_size: u64 = match g.index_format {
-                    57 => 2, // R16_UINT
-                    42 => 4, // R32_UINT
-                    _ => 0,
-                };
-                let ib_len = u64::from(g.index_count) * index_size;
+                if !geometry_ok(g, tier_1_1) {
+                    SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let ib_len = u64::from(g.index_count) * index_size(g.index_format);
                 let vb_len = u64::from(g.vertex_count) * g.stride;
                 let (Some(ib), Some(vb), Some(tr)) = (
                     if g.index_buffer == 0 {
@@ -352,6 +429,10 @@ fn build_one(
         } => {
             // The instances from title memory, each bottom level replaced by ours.
             let n = *count as usize;
+            if n > 262_144 {
+                SKIPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             let mut raw = vec![0u8; n * 64];
             if n > 0 && !crate::host::read_into(*instances as *const u8, &mut raw) {
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
