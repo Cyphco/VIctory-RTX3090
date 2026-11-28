@@ -6813,11 +6813,14 @@ impl Host {
     }
 
     /// Moves the debug layer's messages into our log; returns the first
-    /// error among them.
+    /// error among them. Rate-limits repetitive non-DXR message IDs so debug
+    /// output stays readable while preserving DXR acceleration-structure logs.
     pub(crate) fn log_messages(&self) -> Option<String> {
         let Some(queue) = &self.messages else {
             return None;
         };
+        static SEEN: OnceLock<Mutex<std::collections::HashMap<i32, u64>>> = OnceLock::new();
+        let seen = SEEN.get_or_init(Default::default);
         let mut first_error = None;
         // SAFETY: each message is read into a buffer of the size the queue
         // reports, then the queue is emptied.
@@ -6834,7 +6837,18 @@ impl Host {
                     let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
-                    tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    let count = {
+                        let mut map = seen.lock().unwrap_or_else(|e| e.into_inner());
+                        let entry = map.entry(m.ID.0).or_insert(0);
+                        *entry += 1;
+                        *entry
+                    };
+                    let upper = text.to_ascii_uppercase();
+                    let dxr = upper.contains("RAYTRACING") || upper.contains("ACCELERATION");
+                    let limit = if dxr { 32 } else { 8 };
+                    if count <= limit || count.is_power_of_two() {
+                        tracing::warn!(id = m.ID.0, severity = m.Severity.0, count, "D3D12: {text}");
+                    }
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }
@@ -11827,7 +11841,7 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     // mesh draws stopped at its 45th (run 41).
     for i in from.max(done.saturating_sub(4))..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 32 {
             continue;
         }
         shown += 1;

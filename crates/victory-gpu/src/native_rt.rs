@@ -958,27 +958,42 @@ fn build_one(
             (true, true) => "bvh_refit_top",
         };
         let extra = match b {
-            Build::Bottom { geometries, .. } => geometries
-                .iter()
-                .find(|g| g.vertex_count > 0 && (g.index_buffer == 0 || g.index_count > 0))
-                .map_or_else(String::new, |g| {
-                    format!(
-                        " vf={} if={} vc={} ic={} stride={} opq={} tr={:#x} ib={:#x} vb={:#x}",
-                        g.vertex_format,
-                        g.index_format,
-                        g.vertex_count,
-                        g.index_count,
-                        g.stride,
-                        g.opaque,
-                        g.transform,
-                        g.index_buffer,
-                        g.vertex_buffer
-                    )
-                }),
+            Build::Bottom { geometries, .. } => {
+                let total_tris: u64 = geometries
+                    .iter()
+                    .filter(|g| g.vertex_count > 0 && (g.index_buffer == 0 || g.index_count > 0))
+                    .map(|g| {
+                        let c = if g.index_buffer == 0 {
+                            g.vertex_count
+                        } else {
+                            g.index_count
+                        };
+                        u64::from(c / 3)
+                    })
+                    .sum();
+                let first = geometries
+                    .iter()
+                    .find(|g| g.vertex_count > 0 && (g.index_buffer == 0 || g.index_count > 0))
+                    .map_or_else(String::new, |g| {
+                        format!(
+                            " vf={} if={} vc={} ic={} stride={} opq={} tr={:#x} ib={:#x} vb={:#x}",
+                            g.vertex_format,
+                            g.index_format,
+                            g.vertex_count,
+                            g.index_count,
+                            g.stride,
+                            g.opaque,
+                            g.transform,
+                            g.index_buffer,
+                            g.vertex_buffer
+                        )
+                    });
+                format!(" tris={total_tris}{first}")
+            }
             Build::Top { count, .. } => format!(" inst={count}"),
         };
         format!(
-            "{kind} [native_rt {kind}] dest={dest:#x} src={source_title:#x} tf={title_flags:#x} hf={:#x} rsz={result_size} ssz={scratch_size} sat={scratch_at} descs={}{extra}",
+            "{kind} [native_rt {kind}] dest={dest:#x} src={source_title:#x} hdest={dest_va:#x} hsrc={source_va:#x} tf={title_flags:#x} hf={:#x} rsz={result_size} ssz={scratch_size} sat={scratch_at} descs={}{extra}",
             inputs.Flags.0,
             inputs.NumDescs
         )
