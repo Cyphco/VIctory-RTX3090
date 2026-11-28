@@ -2245,7 +2245,7 @@ mod tests {
             container: hash.as_bytes().to_vec(),
             ambient: None,
             program: None,
-            stock: OnceLock::new(),
+            stock: std::sync::OnceLock::new(),
             translated,
         })
     }
