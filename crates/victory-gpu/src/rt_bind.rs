@@ -38,6 +38,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
 use crate::descriptor::View;
 use crate::object::This;
 
@@ -105,12 +107,14 @@ static GLASS_WATER_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static VARIANTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What a matched dispatch binds: the host top levels for `SLOT_TLAS` and
-/// `SLOT_TLAS_NEAR` (0: none), and for a shadow trace that picks per wave the
-/// title addresses >> 8 (low 32 bits) of the candidates with a host top level
-/// (0 for one without), for `USER_SHADOW_BASE_FIRST`/`_SECOND`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `SLOT_TLAS_NEAR` (0: none), their backing resources so the tracing list can
+/// keep them alive, and for a shadow trace that picks per wave the title
+/// addresses >> 8 (low 32 bits) of the candidates with a host top level (0 for
+/// one without), for `USER_SHADOW_BASE_FIRST`/`_SECOND`.
+#[derive(Clone, Debug)]
 pub(crate) struct Bound {
     pub host: [u64; 2],
+    pub resources: [Option<ID3D12Resource>; 2],
     pub bases: [u32; 2],
 }
 
@@ -196,6 +200,7 @@ pub(crate) fn dispatch(
     let glass = kind == Walks::Glass;
     let view = |slot: u8, dword: u32| crate::descriptor::view(table(slot)? + u64::from(dword) * 4);
     let mut matched = [0u64; 2];
+    let mut resources: [Option<ID3D12Resource>; 2] = [None, None];
     // (register, count row, the top levels it is matched for: 0 first, 1 second, 2 both).
     let walks: &[(Option<u32>, usize, u8)] = match kind {
         Walks::Glass => &[(Some(GLASS_FAR), 0, 0), (Some(GLASS_NEAR), 1, 1)],
@@ -207,7 +212,9 @@ pub(crate) fn dispatch(
     let mut titles = [None; 2];
     for &(register, row, to) in walks {
         let address = find_structure(views, register, view);
-        let host = address.and_then(crate::native_rt::top_level);
+        let host_entry = address.and_then(crate::native_rt::top_level);
+        let host = host_entry.as_ref().map(|(va, _)| *va);
+        let res = host_entry.map(|(_, r)| r);
         let found = classify(address, |_| host);
         if let (Found::NoHost, Some(at)) = (found, address) {
             let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,23 +232,34 @@ pub(crate) fn dispatch(
         match to {
             0 | 1 => {
                 matched[usize::from(to)] = host.unwrap_or(0);
+                resources[usize::from(to)] = res;
                 titles[usize::from(to)] = address;
             }
-            2 => matched = [host.unwrap_or(0); 2],
+            2 => {
+                matched = [host.unwrap_or(0); 2];
+                resources = [res.clone(), res];
+            }
             _ => {}
         }
         COUNTS[row][found as usize].fetch_add(1, Ordering::Relaxed);
     }
     summary();
-    let bound = |host| Bound { host, bases: [0; 2] };
     match kind {
         Walks::Shadow(b) if b.per_wave => {
             let built = matched.iter().filter(|&&m| m != 0).count();
             VARIANTS[built].fetch_add(1, Ordering::Relaxed);
             log_variant(b.hash, b.registers, titles, matched);
-            (built > 0).then(|| Bound { host: matched, bases: bases(titles, matched) })
+            (built > 0).then(|| Bound {
+                host: matched,
+                resources,
+                bases: bases(titles, matched),
+            })
         }
-        Walks::Glass | Walks::Shadow(_) => both(matched).map(bound),
+        Walks::Glass | Walks::Shadow(_) => both(matched).map(|host| Bound {
+            host,
+            resources,
+            bases: [0; 2],
+        }),
         Walks::VBuffer | Walks::Trace => None,
     }
 }

@@ -2120,12 +2120,12 @@ impl State {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] = match kind {
-                            victory_shader::emit::USER_GLASS_NATIVE => rt.map_or(0, |_| 1),
+                            victory_shader::emit::USER_GLASS_NATIVE => rt.as_ref().map_or(0, |_| 1),
                             victory_shader::emit::USER_SHADOW_BASE_FIRST => {
-                                rt.map_or(0, |b| b.bases[0])
+                                rt.as_ref().map_or(0, |b| b.bases[0])
                             }
                             victory_shader::emit::USER_SHADOW_BASE_SECOND => {
-                                rt.map_or(0, |b| b.bases[1])
+                                rt.as_ref().map_or(0, |b| b.bases[1])
                             }
                             _ => self.host_word(compute, kind, u.slot, u.dword, memory.as_ref()),
                         };
@@ -2159,32 +2159,43 @@ impl State {
                         && (slot == victory_shader::emit::SLOT_TLAS
                             || slot == victory_shader::emit::SLOT_TLAS_NEAR)
                     {
-                        let va = match rt {
+                        let bound_tlas = match &rt {
                             Some(b) => {
-                                let (primary, backup) =
+                                let ((primary, primary_res), (backup, backup_res)) =
                                     if slot == victory_shader::emit::SLOT_TLAS_NEAR {
-                                        (b.host[1], b.host[0])
+                                        (
+                                            (b.host[1], b.resources[1].as_ref()),
+                                            (b.host[0], b.resources[0].as_ref()),
+                                        )
                                     } else {
-                                        (b.host[0], b.host[1])
+                                        (
+                                            (b.host[0], b.resources[0].as_ref()),
+                                            (b.host[1], b.resources[1].as_ref()),
+                                        )
                                     };
                                 if primary != 0 {
-                                    Some(primary)
+                                    Some((primary, primary_res.cloned()))
                                 } else if backup != 0 {
-                                    Some(backup)
+                                    Some((backup, backup_res.cloned()))
                                 } else {
-                                    crate::native_rt::latest_tlas_va()
+                                    crate::native_rt::latest_tlas_kept()
+                                        .map(|(va, r)| (va, Some(r)))
                                 }
                             }
-                            None => crate::native_rt::latest_tlas_va(),
+                            None => crate::native_rt::latest_tlas_kept()
+                                .map(|(va, r)| (va, Some(r))),
                         };
-                        if let Some(va) = va {
+                        if let Some((va, res)) = bound_tlas {
+                            if let Some(res) = res {
+                                list.keep(&res);
+                            }
                             if slot == victory_shader::emit::SLOT_TLAS {
                                 static FIRST_BIND: std::sync::Once = std::sync::Once::new();
                                 FIRST_BIND.call_once(|| {
                                     tracing::info!(param, compute, va = format_args!("{va:#x}"), "native RayQuery: first SLOT_TLAS root SRV bound");
                                 });
                             }
-                            // SAFETY: an open list; live host TLAS GPU VA.
+                            // SAFETY: an open list; live host TLAS GPU VA (kept alive on `list`).
                             unsafe {
                                 if compute {
                                     l.SetComputeRootShaderResourceView(param, va);

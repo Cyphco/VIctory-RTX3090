@@ -98,6 +98,14 @@ struct Structure {
 /// Structures neither built nor named by a top level for this many frames
 /// are let go (the title has reused or freed their memory).
 const IDLE_FRAMES: u64 = 300;
+/// Frames a replaced or evicted host structure/scratch buffer stays alive
+/// after leaving `Store` so in-flight tracing and TLAS-build command lists
+/// across thin workers and relay queues never reference a freed GPU VA.
+const RETIRE_FRAMES: u64 = 16;
+
+fn retire_keep(retired_frame: u64, current_frame: u64) -> bool {
+    current_frame.saturating_sub(retired_frame) < RETIRE_FRAMES
+}
 
 /// `D3D12_RAYTRACING_INSTANCE_DESC`: 64 bytes, the instance id (low 24
 /// bits) and mask (high 8) in the dword at 48, the bottom level's address
@@ -111,6 +119,8 @@ const INSTANCE_BLAS_AT: usize = 56;
 struct Store {
     by_title: HashMap<u64, Structure>,
     scratch: Option<Structure>,
+    latest_tlas: Option<(u64, ID3D12Resource)>,
+    retired: Vec<(u64, ID3D12Resource)>,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -211,10 +221,17 @@ pub(crate) fn latest_tlas_va() -> Option<u64> {
     (va != 0).then_some(va)
 }
 
+/// Primary host TLAS GPU VA together with its backing resource so tracing
+/// command lists can `list.keep(&res)` for the duration of GPU execution.
+pub(crate) fn latest_tlas_kept() -> Option<(u64, ID3D12Resource)> {
+    let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    store.as_ref()?.latest_tlas.clone()
+}
+
 /// The host GPU address of the top level built for title address
-/// `address`, if one was built and is kept (`crate::rt_bind`). Asking keeps
-/// it from being let go.
-pub(crate) fn top_level(address: u64) -> Option<u64> {
+/// `address`, if one was built and is kept (`crate::rt_bind`), together with
+/// its backing resource. Asking keeps it from being let go.
+pub(crate) fn top_level(address: u64) -> Option<(u64, ID3D12Resource)> {
     if !on() {
         return None;
     }
@@ -225,7 +242,7 @@ pub(crate) fn top_level(address: u64) -> Option<u64> {
     }
     st.used = crate::frame::current();
     // SAFETY: a live buffer.
-    Some(unsafe { st.buffer.GetGPUVirtualAddress() })
+    Some((unsafe { st.buffer.GetGPUVirtualAddress() }, st.buffer.clone()))
 }
 
 /// How many top levels are kept, for `crate::rt_bind`'s summary.
@@ -349,18 +366,22 @@ pub fn copy(dest: u64, source: u64, mode: u32) {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    let frame = crate::frame::current();
     let alias = Structure {
         buffer: src.buffer.clone(),
         size: 0,
         sig: src.sig,
-        used: crate::frame::current(),
+        used: frame,
         top_built: src.top_built,
         built: src.built,
         updatable: src.updatable,
         shape: src.shape,
         init_frame: src.init_frame,
     };
-    store.by_title.insert(dest, alias);
+    if let Some(old) = store.by_title.insert(dest, alias) {
+        sub_bytes(old.size);
+        store.retired.push((frame, old.buffer));
+    }
     ALIASED.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -507,20 +528,25 @@ pub fn build(list: *const Object, builds: &[Build]) {
             let store = store_guard.get_or_insert_with(|| Store {
                 by_title: HashMap::new(),
                 scratch: None,
+                latest_tlas: None,
+                retired: Vec::new(),
             });
             // Once a frame: let go of structures the title stopped using.
             let frame = crate::frame::current();
             static SWEPT: AtomicU64 = AtomicU64::new(u64::MAX);
             if SWEPT.swap(frame, Ordering::Relaxed) != frame {
+                let retired = &mut store.retired;
                 store.by_title.retain(|_, st| {
                     let keep = frame.saturating_sub(st.used) < IDLE_FRAMES;
                     if !keep {
                         host.keep(&st.buffer);
+                        retired.push((frame, st.buffer.clone()));
                         sub_bytes(st.size);
                         FREED.fetch_add(1, Ordering::Relaxed);
                     }
                     keep
                 });
+                retired.retain(|(at, _)| retire_keep(*at, frame));
             }
             let mut batch = batch::on().then(batch::Batch::default);
             // Flush prior compute UAV writes (skinning, hair VB/IB, transforms) before BVH reads.
@@ -815,8 +841,9 @@ fn build_one(
             init_frame: frame,
         };
         if let Some(old) = store.by_title.insert(dest, fresh) {
-            // The list may still read the old one: it holds it until done.
+            // Keep on the building list and defer release for other in-flight lists.
             host.keep(&old.buffer);
+            store.retired.push((frame, old.buffer));
             sub_bytes(old.size);
         }
     } else if let Some(st) = store.by_title.get_mut(&dest) {
@@ -870,6 +897,7 @@ fn build_one(
         };
         if let Some(old) = store.scratch.replace(fresh) {
             host.keep(&old.buffer);
+            store.retired.push((frame, old.buffer));
         }
     }
     let (Some(result), Some(scratch)) = (store.by_title.get(&dest), store.scratch.as_ref()) else {
@@ -971,6 +999,10 @@ fn build_one(
                     LATEST_TLAS_INSTANCES.store(n, Ordering::Relaxed);
                     LATEST_TLAS_FRAME.store(frame, Ordering::Relaxed);
                     LATEST_TLAS_VA.store(desc.DestAccelerationStructureData, Ordering::Release);
+                    store.latest_tlas = store
+                        .by_title
+                        .get(&dest)
+                        .map(|st| (desc.DestAccelerationStructureData, st.buffer.clone()));
                 }
             }
             BUILT_TOP.fetch_add(1, Ordering::Relaxed);
@@ -1658,5 +1690,13 @@ mod tests {
             assert_eq!(geom_idx, 0);
             assert_eq!(prim_idx, 0);
         }
+    }
+
+    #[test]
+    fn retired_buffers_stay_alive_for_retire_window() {
+        assert!(retire_keep(10, 10));
+        assert!(retire_keep(10, 10 + RETIRE_FRAMES - 1));
+        assert!(!retire_keep(10, 10 + RETIRE_FRAMES));
+        assert!(retire_keep(10, 5));
     }
 }
