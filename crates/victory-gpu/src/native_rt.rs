@@ -25,6 +25,7 @@ use windows::core::Interface;
 use crate::object::Object;
 
 mod batch;
+mod rage;
 mod refit;
 
 /// Whether host DXR acceleration structures are built (`VICTORY_NATIVE_BVH=1`,
@@ -115,12 +116,23 @@ const INSTANCE_MASK_AT: usize = 48;
 const INSTANCE_FLAGS_AT: usize = 55;
 const INSTANCE_BLAS_AT: usize = 56;
 
+/// Cached decoded host triangle/index upload buffer (`vf == 16` or `if == 53`).
+struct DecodedBuf {
+    buffer: ID3D12Resource,
+    va: u64,
+    size: u64,
+    used: u64,
+    fingerprint: u64,
+}
+
 /// The host structures by title address, and the shared scratch buffer.
 struct Store {
     by_title: HashMap<u64, Structure>,
     scratch: Option<Structure>,
     latest_tlas: Option<(u64, ID3D12Resource)>,
     retired: Vec<(u64, ID3D12Resource)>,
+    decoded_vb: HashMap<(u64, u32, u64), DecodedBuf>,
+    decoded_ib: HashMap<(u64, u32, bool), DecodedBuf>,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -135,6 +147,11 @@ static SKIP_HOST_ADDR: AtomicU64 = AtomicU64::new(0);
 static SKIP_TOP_READ: AtomicU64 = AtomicU64::new(0);
 static SKIP_PREBUILD: AtomicU64 = AtomicU64::new(0);
 static SKIP_COPY: AtomicU64 = AtomicU64::new(0);
+static SKIP_DECODE: AtomicU64 = AtomicU64::new(0);
+static DECODED_VB: AtomicU64 = AtomicU64::new(0);
+static DECODED_IB: AtomicU64 = AtomicU64::new(0);
+static DECODED_HIT: AtomicU64 = AtomicU64::new(0);
+static DECODED_BYTES: AtomicU64 = AtomicU64::new(0);
 static MISSING_BLAS: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static REUSED: AtomicU64 = AtomicU64::new(0);
@@ -329,6 +346,10 @@ fn vertex_format_layout(format: u32, tier_1_1: bool) -> Option<(u64, u64)> {
 
 /// Whether a triangle geometry is valid for host DXR (prevents device hang/removal).
 fn geometry_ok(g: &Triangles, tier_1_1: bool) -> bool {
+    if !rage::stride_bits_ok(g.stride) {
+        return false;
+    }
+    let stride = rage::actual_stride(g.stride);
     let indices_ok = if g.index_buffer == 0 {
         g.vertex_count % 3 == 0
     } else {
@@ -336,17 +357,20 @@ fn geometry_ok(g: &Triangles, tier_1_1: bool) -> bool {
         isz != 0 && g.index_count % 3 == 0 && g.index_buffer.is_multiple_of(isz)
     };
     let Some((min_stride, align)) =
-        vertex_format_layout(remap_vertex_format(g.vertex_format, g.stride), tier_1_1)
+        vertex_format_layout(remap_vertex_format(g.vertex_format, stride), tier_1_1)
     else {
         return false;
     };
+    let quant_hdr_ok =
+        g.vertex_format != rage::RAGE_QUANTIZED_VB_FORMAT || g.vertex_buffer >= 32;
     indices_ok
+        && quant_hdr_ok
         && (g.transform == 0 || g.transform.is_multiple_of(16))
         && g.vertex_buffer != 0
         && g.vertex_buffer.is_multiple_of(align)
-        && g.stride >= min_stride
-        && g.stride <= 4096
-        && g.stride.is_multiple_of(align)
+        && stride >= min_stride
+        && stride <= 4096
+        && stride.is_multiple_of(align)
         && g.vertex_count <= (1 << 24)
         && g.index_count <= (1 << 25)
 }
@@ -500,6 +524,127 @@ fn sub_bytes(size: u64) {
     BYTES.fetch_sub(size.min(BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
 }
 
+fn sub_decoded_bytes(size: u64) {
+    DECODED_BYTES.fetch_sub(
+        size.min(DECODED_BYTES.load(Ordering::Relaxed)),
+        Ordering::Relaxed,
+    );
+}
+
+fn upload_decoded(bytes: &[u8]) -> Option<(ID3D12Resource, u64, u64)> {
+    let alloc = (bytes.len() as u64).max(256);
+    let (buf, data) = crate::host::host()?.upload_buffer(alloc)?;
+    // SAFETY: `upload_buffer` maps at least `alloc >= bytes.len()` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+        buf.Unmap(0, None);
+    }
+    // SAFETY: live upload buffer.
+    let va = unsafe { buf.GetGPUVirtualAddress() };
+    DECODED_BYTES.fetch_add(alloc, Ordering::Relaxed);
+    Some((buf, va, alloc))
+}
+
+fn get_or_decode_ib(
+    host: &crate::host::HostList,
+    store: &mut Store,
+    dest: u64,
+    g: &Triangles,
+    flip: bool,
+    frame: u64,
+) -> Option<u64> {
+    let fp = rage::read_ib_fingerprint(g.index_buffer)?;
+    let key = (g.index_buffer & !3, g.index_count, flip);
+    if let Some(entry) = store.decoded_ib.get_mut(&key)
+        && entry.fingerprint == fp
+    {
+        entry.used = frame;
+        host.keep(&entry.buffer);
+        DECODED_HIT.fetch_add(1, Ordering::Relaxed);
+        return Some(entry.va);
+    }
+    let decoded = rage::decode_ib_from_title(g.index_buffer, g.index_count, g.vertex_count, flip)?;
+    let (buf, va, alloc) = upload_decoded(&decoded.bytes)?;
+    host.keep(&buf);
+    DECODED_IB.fetch_add(1, Ordering::Relaxed);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::info!(
+            dest = format_args!("{dest:#x}"),
+            tris = g.index_count / 3,
+            clusters = decoded.clusters,
+            hdr1 = decoded.hdr1,
+            flip,
+            max_vi = decoded.max_vi,
+            vc = g.vertex_count,
+            "native bvh: unpacked RAGE meshlet IB (first 4)"
+        );
+    }
+    let entry = DecodedBuf {
+        buffer: buf,
+        va,
+        size: alloc,
+        used: frame,
+        fingerprint: fp,
+    };
+    if let Some(old) = store.decoded_ib.insert(key, entry) {
+        host.keep(&old.buffer);
+        store.retired.push((frame, old.buffer));
+        sub_decoded_bytes(old.size);
+    }
+    Some(va)
+}
+
+fn get_or_decode_vb(
+    host: &crate::host::HostList,
+    store: &mut Store,
+    dest: u64,
+    g: &Triangles,
+    stride: u64,
+    frame: u64,
+) -> Option<u64> {
+    let fp = rage::read_vb_fingerprint(g.vertex_buffer)?;
+    let key = (g.vertex_buffer, g.vertex_count, stride);
+    if let Some(entry) = store.decoded_vb.get_mut(&key)
+        && entry.fingerprint == fp
+    {
+        entry.used = frame;
+        host.keep(&entry.buffer);
+        DECODED_HIT.fetch_add(1, Ordering::Relaxed);
+        return Some(entry.va);
+    }
+    let decoded = rage::decode_vb_from_title(g.vertex_buffer, g.vertex_count, stride)?;
+    let (buf, va, alloc) = upload_decoded(&decoded.bytes)?;
+    host.keep(&buf);
+    DECODED_VB.fetch_add(1, Ordering::Relaxed);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::info!(
+            dest = format_args!("{dest:#x}"),
+            vc = g.vertex_count,
+            bias = ?decoded.header.bias,
+            scale = ?decoded.header.scale,
+            swizzle = decoded.header.swizzle,
+            min_xyz = ?decoded.min_xyz,
+            max_xyz = ?decoded.max_xyz,
+            "native bvh: decoded RAGE quantized VB (first 4)"
+        );
+    }
+    let entry = DecodedBuf {
+        buffer: buf,
+        va,
+        size: alloc,
+        used: frame,
+        fingerprint: fp,
+    };
+    if let Some(old) = store.decoded_vb.insert(key, entry) {
+        host.keep(&old.buffer);
+        store.retired.push((frame, old.buffer));
+        sub_decoded_bytes(old.size);
+    }
+    Some(va)
+}
+
 /// Builds `builds` into the host list behind the title list `list` (works with
 /// both direct recording and `VICTORY_THIN=1` parallel command lists).
 pub fn build(list: *const Object, builds: &[Build]) {
@@ -545,6 +690,8 @@ pub fn build(list: *const Object, builds: &[Build]) {
                 scratch: None,
                 latest_tlas: None,
                 retired: Vec::new(),
+                decoded_vb: HashMap::new(),
+                decoded_ib: HashMap::new(),
             });
             // Once a frame: let go of structures the title stopped using.
             let frame = crate::frame::current();
@@ -558,6 +705,24 @@ pub fn build(list: *const Object, builds: &[Build]) {
                         retired.push((frame, st.buffer.clone()));
                         sub_bytes(st.size);
                         FREED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    keep
+                });
+                store.decoded_vb.retain(|_, d| {
+                    let keep = frame.saturating_sub(d.used) < IDLE_FRAMES;
+                    if !keep {
+                        host.keep(&d.buffer);
+                        retired.push((frame, d.buffer.clone()));
+                        sub_decoded_bytes(d.size);
+                    }
+                    keep
+                });
+                store.decoded_ib.retain(|_, d| {
+                    let keep = frame.saturating_sub(d.used) < IDLE_FRAMES;
+                    if !keep {
+                        host.keep(&d.buffer);
+                        retired.push((frame, d.buffer.clone()));
+                        sub_decoded_bytes(d.size);
                     }
                     keep
                 });
@@ -703,17 +868,64 @@ fn build_one(
                 }
             }
             for g in active {
-                let ib_len = u64::from(g.index_count) * index_size(g.index_format);
-                let vb_len = u64::from(g.vertex_count) * g.stride;
-                let (Some(ib), Some(vb), Some(tr)) = (
-                    if g.index_buffer == 0 {
-                        Some(0)
-                    } else {
-                        host_address(host, g.index_buffer, ib_len)
-                    },
-                    host_address(host, g.vertex_buffer, vb_len),
-                    host_address(host, g.transform, 48),
-                ) else {
+                let stride = rage::actual_stride(g.stride);
+                let flip = rage::flip_winding(g.stride);
+                let (ib, ib_fmt) = if g.index_buffer == 0 {
+                    (0u64, 0i32)
+                } else if g.index_format == rage::RAGE_MESHLET_IB_FORMAT {
+                    let Some(va) = get_or_decode_ib(host, store, *dest, g, flip, frame) else {
+                        static FAIL_IB_LOG: AtomicU64 = AtomicU64::new(0);
+                        if FAIL_IB_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::info!(
+                                dest = format_args!("{dest:#x}"),
+                                ib = format_args!("{:#x}", g.index_buffer),
+                                ic = g.index_count,
+                                vc = g.vertex_count,
+                                flip,
+                                "native bvh: failed to unpack RAGE meshlet IB (first 8)"
+                            );
+                        }
+                        SKIP_DECODE.fetch_add(1, Ordering::Relaxed);
+                        SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    (va, 57i32)
+                } else {
+                    let ib_len = u64::from(g.index_count) * index_size(g.index_format);
+                    let Some(va) = host_address(host, g.index_buffer, ib_len) else {
+                        SKIP_HOST_ADDR.fetch_add(1, Ordering::Relaxed);
+                        SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    (va, remap_index_format(g.index_format) as i32)
+                };
+                let (vb, vb_fmt, vb_stride) = if g.vertex_format == rage::RAGE_QUANTIZED_VB_FORMAT {
+                    let Some(va) = get_or_decode_vb(host, store, *dest, g, stride, frame) else {
+                        static FAIL_VB_LOG: AtomicU64 = AtomicU64::new(0);
+                        if FAIL_VB_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                            tracing::info!(
+                                dest = format_args!("{dest:#x}"),
+                                vb = format_args!("{:#x}", g.vertex_buffer),
+                                vc = g.vertex_count,
+                                stride,
+                                "native bvh: failed to decode RAGE quantized VB (first 8)"
+                            );
+                        }
+                        SKIP_DECODE.fetch_add(1, Ordering::Relaxed);
+                        SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    (va, 6i32, 12u64)
+                } else {
+                    let vb_len = u64::from(g.vertex_count) * stride;
+                    let Some(va) = host_address(host, g.vertex_buffer, vb_len) else {
+                        SKIP_HOST_ADDR.fetch_add(1, Ordering::Relaxed);
+                        SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    (va, remap_vertex_format(g.vertex_format, stride) as i32, stride)
+                };
+                let Some(tr) = host_address(host, g.transform, 48) else {
                     SKIP_HOST_ADDR.fetch_add(1, Ordering::Relaxed);
                     SKIPPED.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -728,20 +940,14 @@ fn build_one(
                     Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                         Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                             Transform3x4: tr,
-                            IndexFormat: DXGI_FORMAT(if ib == 0 {
-                                0
-                            } else {
-                                remap_index_format(g.index_format) as i32
-                            }),
-                            VertexFormat: DXGI_FORMAT(
-                                remap_vertex_format(g.vertex_format, g.stride) as i32,
-                            ),
+                            IndexFormat: DXGI_FORMAT(ib_fmt),
+                            VertexFormat: DXGI_FORMAT(vb_fmt),
                             IndexCount: if ib == 0 { 0 } else { g.index_count },
                             VertexCount: g.vertex_count,
                             IndexBuffer: ib,
                             VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
                                 StartAddress: vb,
-                                StrideInBytes: g.stride,
+                                StrideInBytes: vb_stride,
                             },
                         },
                     },
@@ -1163,6 +1369,11 @@ fn summary(kept: usize) {
         refit_refused = REFIT_REFUSED.swap(0, Ordering::Relaxed),
         barriers = BARRIERS.swap(0, Ordering::Relaxed),
         fast_trace_capped = FAST_TRACE_CAPPED.swap(0, Ordering::Relaxed),
+        decoded_vb = DECODED_VB.swap(0, Ordering::Relaxed),
+        decoded_ib = DECODED_IB.swap(0, Ordering::Relaxed),
+        decoded_hit = DECODED_HIT.swap(0, Ordering::Relaxed),
+        skip_decode = SKIP_DECODE.swap(0, Ordering::Relaxed),
+        decoded_mb = DECODED_BYTES.load(Ordering::Relaxed) >> 20,
         structures_kept = kept,
         mb_live = BYTES.load(Ordering::Relaxed) >> 20,
         main_tlas_instances = LATEST_TLAS_INSTANCES.load(Ordering::Relaxed),
@@ -1416,6 +1627,58 @@ mod tests {
         assert_eq!((blas(0), mask(0)), (0xdead_0000, 0xff00_0007));
         assert_eq!(raw[INSTANCE_FLAGS_AT], 0x07);
         assert_eq!((blas(1), mask(1)), (0, 0));
+    }
+
+    #[test]
+    fn rage_stride_flip_bit_and_quant_header_check() {
+        // Flip bit 0x8000 is allowed alongside valid 8-byte (vf=16) and 12-byte (vf=6) strides.
+        assert!(geometry_ok(
+            &Triangles {
+                vertex_format: 16,
+                index_format: 53,
+                stride: 32776, // 0x8008
+                ..tri(0x200)
+            },
+            true
+        ));
+        assert!(geometry_ok(
+            &Triangles {
+                vertex_format: 6,
+                index_format: 53,
+                stride: 32780, // 0x800c
+                ..tri(0x200)
+            },
+            true
+        ));
+        // Upper stride bits beyond 16 bits are rejected.
+        assert!(!geometry_ok(
+            &Triangles {
+                vertex_format: 16,
+                index_format: 53,
+                stride: 0x1_0008,
+                ..tri(0x200)
+            },
+            true
+        ));
+        // Quantized vf=16 requires vb >= 32 for its 32-byte header prefix.
+        assert!(!geometry_ok(
+            &Triangles {
+                vertex_format: 16,
+                index_format: 53,
+                stride: 8,
+                ..tri(0x10)
+            },
+            true
+        ));
+        assert!(geometry_ok(
+            &Triangles {
+                vertex_format: 16,
+                index_format: 53,
+                stride: 8,
+                ..tri(0x20)
+            },
+            true
+        ));
     }
 
     /// End-to-end hardware DXR 1.1 smoke test: builds a 1-triangle BLAS + TLAS
