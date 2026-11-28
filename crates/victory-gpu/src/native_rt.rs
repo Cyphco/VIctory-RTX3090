@@ -203,6 +203,17 @@ fn index_size(format: u32) -> u64 {
     }
 }
 
+/// Remaps Xbox position formats that share XYZ prefix layout with a host DXR format:
+/// `DXGI_FORMAT_R32G32B32A32_FLOAT` (2) with `stride >= 16` reads the XYZ channels at
+/// `+0..+12` as `DXGI_FORMAT_R32G32B32_FLOAT` (6).
+fn remap_vertex_format(format: u32, stride: u64) -> u32 {
+    if format == 2 && stride >= 16 {
+        6
+    } else {
+        format
+    }
+}
+
 /// Whether DXR takes `format` as a vertex position format (Tier 1.0 + Tier 1.1).
 fn vertex_format_ok(format: u32, tier_1_1: bool) -> bool {
     match format {
@@ -220,7 +231,7 @@ fn geometry_ok(g: &Triangles, tier_1_1: bool) -> bool {
         index_size(g.index_format) != 0 && g.index_count % 3 == 0
     };
     indices_ok
-        && vertex_format_ok(g.vertex_format, tier_1_1)
+        && vertex_format_ok(remap_vertex_format(g.vertex_format, g.stride), tier_1_1)
         && g.stride > 0
         && g.stride <= 4096
         && g.vertex_count <= (1 << 24)
@@ -502,13 +513,33 @@ fn build_one(
             geometries,
             ..
         } => {
-            if geometries.is_empty() || !geometries.iter().all(|g| geometry_ok(g, tier_1_1)) {
+            let active: Vec<&Triangles> = geometries
+                .iter()
+                .filter(|g| g.vertex_count > 0 && (g.index_buffer == 0 || g.index_count > 0))
+                .collect();
+            if active.is_empty() || !active.iter().all(|g| geometry_ok(g, tier_1_1)) {
+                static REFUSED_LOG: AtomicU64 = AtomicU64::new(0);
+                if let Some(bad) = active.iter().find(|g| !geometry_ok(g, tier_1_1))
+                    && REFUSED_LOG.fetch_add(1, Ordering::Relaxed) < 8
+                {
+                    tracing::info!(
+                        dest = format_args!("{dest:#x}"),
+                        geom = ?bad,
+                        "native bvh: refused geometry (first 8)"
+                    );
+                } else if active.is_empty() && REFUSED_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::info!(
+                        dest = format_args!("{dest:#x}"),
+                        raw_count = geometries.len(),
+                        "native bvh: refused geometry (all empty, first 8)"
+                    );
+                }
                 REFUSED.fetch_add(1, Ordering::Relaxed);
                 SKIP_GEOM.fetch_add(1, Ordering::Relaxed);
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            for g in geometries {
+            for g in active {
                 let ib_len = u64::from(g.index_count) * index_size(g.index_format);
                 let vb_len = u64::from(g.vertex_count) * g.stride;
                 let (Some(ib), Some(vb), Some(tr)) = (
@@ -539,7 +570,9 @@ fn build_one(
                             } else {
                                 g.index_format as i32
                             }),
-                            VertexFormat: DXGI_FORMAT(g.vertex_format as i32),
+                            VertexFormat: DXGI_FORMAT(
+                                remap_vertex_format(g.vertex_format, g.stride) as i32,
+                            ),
                             IndexCount: if ib == 0 { 0 } else { g.index_count },
                             VertexCount: g.vertex_count,
                             IndexBuffer: ib,
@@ -969,6 +1002,23 @@ mod tests {
         assert!(!geometry_ok(
             &Triangles {
                 stride: 0,
+                ..tri(0x200)
+            },
+            false
+        ));
+        assert!(geometry_ok(
+            &Triangles {
+                vertex_format: 2,
+                stride: 16,
+                ..tri(0x200)
+            },
+            false
+        ));
+        assert_eq!(remap_vertex_format(2, 16), 6);
+        assert!(!geometry_ok(
+            &Triangles {
+                vertex_format: 2,
+                stride: 12,
                 ..tri(0x200)
             },
             false

@@ -136,7 +136,10 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        if builder_asked() {
+        if builder_asked()
+            || victory_shader::emit::native_glass()
+            || victory_shader::emit::native_shadow()
+        {
             return false;
         }
         // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while

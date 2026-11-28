@@ -618,7 +618,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 
 /// Ray-tracing walk classification and table SRV bindings for compute pipeline `this`.
 #[cfg(windows)]
-pub(crate) fn ray_views(this: This) -> Option<(Walks, Vec<(u8, u32, u32)>)> {
+pub(crate) fn ray_views<'a>(this: This) -> Option<(Walks, &'a [(u8, u32, u32)])> {
     if this.is_null() {
         return None;
     }
@@ -649,26 +649,21 @@ pub(crate) fn ray_views(this: This) -> Option<(Walks, Vec<(u8, u32, u32)>)> {
                     .find_map(|h| victory_shader::emit::shadow_binding(h))
             }) {
                 Walks::Shadow(b)
+            } else if s
+                .program_name()
+                .as_deref()
+                .is_some_and(|n| n.starts_with("CS_RaytraceVBuffer"))
+            {
+                Walks::VBuffer
+            } else if t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS) {
+                Walks::Trace
             } else {
-                let name = s.program_name();
-                if name
-                    .as_deref()
-                    .is_some_and(|n| n.starts_with("CS_RaytraceVBuffer"))
-                {
-                    Walks::VBuffer
-                } else if t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS)
-                    || name
-                        .as_deref()
-                        .is_some_and(|n| n.contains("Ray") || n.contains("BVH"))
-                {
-                    Walks::Trace
-                } else {
-                    return None;
-                }
+                return None;
             };
             Some((walk, views))
         })
-        .clone()
+        .as_ref()
+        .map(|(w, v)| (*w, v.as_slice()))
 }
 
 /// Host pipelines queued and not made yet.

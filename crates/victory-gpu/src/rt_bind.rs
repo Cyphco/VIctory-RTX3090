@@ -188,7 +188,7 @@ pub(crate) fn dispatch(
     };
     let mut titles = [None; 2];
     for &(register, row, to) in walks {
-        let address = find_structure(&views, register, view);
+        let address = find_structure(views, register, view);
         let host = address.and_then(crate::native_rt::top_level);
         let found = classify(address, |_| host);
         if let (Found::NoHost, Some(at)) = (found, address) {

@@ -2063,7 +2063,9 @@ impl State {
             let has_glass_user = t.host.user_data.iter().any(|u| {
                 u.root == RootType::Other(victory_shader::emit::USER_GLASS_NATIVE)
             });
-            let rt = if compute {
+            let uses_tlas = t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS)
+                || t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS_NEAR);
+            let rt = if compute && uses_tlas {
                 let alpha = p.name.contains("Alpha") || p.name.contains("alpha");
                 crate::rt_bind::dispatch(self.pipeline as This, alpha, |slot| {
                     match self.roots_ref(true).get(usize::from(slot)) {
