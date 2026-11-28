@@ -519,9 +519,9 @@ struct Lower<'a> {
     traverse_join_vals: HashMap<Value, (V, usize)>,
     /// `rq_done` DXIL block emitted for each replaced region, keyed by its `header` IR block.
     traverse_done: HashMap<usize, usize>,
-    /// Last `glass_query` (`indices == false`) handle in the current IR block,
-    /// keyed by `usize::from(marker.near)`: `(guard, mask, origin, direction, extent, rq)`.
-    last_glass_rq: [Option<(Option<V>, V, [V; 3], [V; 3], V, V)>; 2],
+    /// Last unguarded `glass_query` (`indices == false`) handle in the current IR block,
+    /// keyed by `usize::from(marker.near)`: `(mask, origin_raw, direction_raw, extent_raw, rq)`.
+    last_glass_rq: [Option<(V, [V; 3], [V; 3], V, V)>; 2],
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what

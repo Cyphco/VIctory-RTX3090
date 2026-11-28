@@ -428,8 +428,14 @@ fn tier(device: &ID3D12Device) -> i32 {
 
 /// The title's flags without an update (built from scratch), or with one
 /// for a host refit ([`refit::host_flags`]).
-fn flags(title: u32, refit: bool) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(refit::host_flags(title, refit) as i32)
+fn flags(
+    title: u32,
+    refit: bool,
+    is_top: bool,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+        refit::host_flags(title, refit, is_top) as i32,
+    )
 }
 
 fn sub_bytes(size: u64) {
@@ -665,7 +671,7 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: flags(*f, refit),
+                    Flags: flags(*f, refit, false),
                     NumDescs: geometry.len() as u32,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -718,7 +724,7 @@ fn build_one(
                 *dest,
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                    Flags: flags(*f, refit),
+                    Flags: flags(*f, refit, true),
                     NumDescs: *count,
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -870,7 +876,7 @@ fn build_one(
     }
     if let Some(st) = store.by_title.get_mut(&dest) {
         st.built = true;
-        st.updatable = refit::host_flags(title_flags, refit) & refit::ALLOW_UPDATE != 0;
+        st.updatable = refit::host_flags(title_flags, refit, top) & refit::ALLOW_UPDATE != 0;
         st.shape = shape;
     }
     match b {

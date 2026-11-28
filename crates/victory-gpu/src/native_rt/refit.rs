@@ -77,14 +77,14 @@ pub(super) fn top_shape(title_flags: u32, count: u32) -> u64 {
 /// for a refit). With the switch on, a structure the title updates is built
 /// with `ALLOW_UPDATE` even when the request named only `PERFORM_UPDATE`, so
 /// that the next update can be a refit.
-pub(super) fn host_flags(title_flags: u32, refit: bool) -> u32 {
+pub(super) fn host_flags(title_flags: u32, refit: bool, is_top: bool) -> u32 {
     let base = title_flags & 0x1f;
     if refit {
         base | ALLOW_UPDATE | PERFORM_UPDATE
     } else if on() && asked(title_flags) {
         base | ALLOW_UPDATE
-    } else if (title_flags & ALLOW_UPDATE == 0) && !asked(title_flags) {
-        // Static non-updatable structures are built once and traced many times.
+    } else if !is_top && (title_flags & ALLOW_UPDATE == 0) && !asked(title_flags) {
+        // Static non-updatable BLAS structures are built once and traced many times.
         (base & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
     } else {
         base
@@ -168,19 +168,30 @@ mod tests {
         assert!(!on());
         // Off: an update request is built from scratch with the title's own
         // flags, as before the switch.
-        assert_eq!(host_flags(0x20 | 0x4, false), 0x4);
-        assert_eq!(host_flags(0x21, false), 0x1);
+        assert_eq!(host_flags(0x20 | 0x4, false, false), 0x4);
+        assert_eq!(host_flags(0x21, false, false), 0x1);
     }
 
     #[test]
     fn static_builds_upgrade_to_fast_trace() {
-        assert_eq!(host_flags(0, false), PREFER_FAST_TRACE);
-        assert_eq!(host_flags(PREFER_FAST_BUILD, false), PREFER_FAST_TRACE);
+        assert_eq!(host_flags(0, false, false), PREFER_FAST_TRACE);
         assert_eq!(
-            host_flags(ALLOW_UPDATE | PREFER_FAST_BUILD, false),
+            host_flags(PREFER_FAST_BUILD, false, false),
+            PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            host_flags(PREFER_FAST_BUILD, false, true),
+            PREFER_FAST_BUILD
+        );
+        assert_eq!(host_flags(0, false, true), 0);
+        assert_eq!(
+            host_flags(ALLOW_UPDATE | PREFER_FAST_BUILD, false, false),
             ALLOW_UPDATE | PREFER_FAST_BUILD
         );
-        assert_eq!(host_flags(0x20 | 0x4, true), 0x4 | ALLOW_UPDATE | PERFORM_UPDATE);
+        assert_eq!(
+            host_flags(0x20 | 0x4, true, false),
+            0x4 | ALLOW_UPDATE | PERFORM_UPDATE
+        );
     }
 
     #[test]
@@ -195,10 +206,10 @@ mod tests {
     fn a_refit_keeps_updates_allowed() {
         // DXR: an update of an updatable structure, keeping its other flags.
         assert_eq!(
-            host_flags(0x20 | 0x4, true),
+            host_flags(0x20 | 0x4, true, false),
             0x4 | ALLOW_UPDATE | PERFORM_UPDATE
         );
-        assert_eq!(host_flags(0x21, true), ALLOW_UPDATE | PERFORM_UPDATE);
+        assert_eq!(host_flags(0x21, true, true), ALLOW_UPDATE | PERFORM_UPDATE);
     }
 
     #[test]
