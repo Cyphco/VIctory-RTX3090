@@ -687,9 +687,20 @@ fn build_one(
                 return;
             }
             audit_blas(*dest, *f, &active);
-            let fast_trace_ok = total_triangles(&active) <= refit::FAST_TRACE_MAX_TRIS;
+            let tris = total_triangles(&active);
+            let fast_trace_ok = tris <= refit::fast_trace_max_tris();
             if !fast_trace_ok && (*f & refit::ALLOW_UPDATE == 0) && !refit::asked(*f) {
-                FAST_TRACE_CAPPED.fetch_add(1, Ordering::Relaxed);
+                let n = FAST_TRACE_CAPPED.fetch_add(1, Ordering::Relaxed);
+                static CAPPED_LOG: AtomicU64 = AtomicU64::new(0);
+                if CAPPED_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::info!(
+                        dest = format_args!("{dest:#x}"),
+                        tris,
+                        descs = active.len(),
+                        capped_total = n + 1,
+                        "native bvh: static BLAS kept on PREFER_FAST_BUILD above triangle cap (first 8)"
+                    );
+                }
             }
             for g in active {
                 let ib_len = u64::from(g.index_count) * index_size(g.index_format);

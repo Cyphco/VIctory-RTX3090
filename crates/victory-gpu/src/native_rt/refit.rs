@@ -31,7 +31,17 @@ pub(super) const PERFORM_UPDATE: u32 = 0x20;
 /// BLAS to `PREFER_FAST_TRACE`. Larger multi-geometry streaming BLASes
 /// (e.g. 1 MB+ `vf=16` meshes) stay on the title's `PREFER_FAST_BUILD` to
 /// avoid >2 s NVIDIA DXR SAH build TDR hangs (`0x887A0006`).
-pub(super) const FAST_TRACE_MAX_TRIS: u64 = 8_192;
+pub(super) const FAST_TRACE_MAX_TRIS: u64 = 24_576;
+
+pub(super) fn fast_trace_max_tris() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_FAST_TRACE_MAX_TRIS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(FAST_TRACE_MAX_TRIS)
+    })
+}
 /// The build flags DXR knows besides the update ones (fast trace, fast
 /// build, minimize memory, ...): an update must carry the source's.
 const OTHER_FLAGS: u32 = 0x1f & !ALLOW_UPDATE;
@@ -177,6 +187,7 @@ mod tests {
     fn off_by_default() {
         assert!(std::env::var_os("VICTORY_NATIVE_BVH_REFIT").is_none());
         assert!(!on());
+        assert_eq!(fast_trace_max_tris(), 24_576);
         // Off: an update request is built from scratch with the title's own
         // flags, as before the switch.
         assert_eq!(host_flags(0x20 | 0x4, false, false), 0x4);
