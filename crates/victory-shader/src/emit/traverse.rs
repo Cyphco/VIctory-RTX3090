@@ -871,6 +871,16 @@ fn match_region(
         decline!("no live outs");
     }
 
+    let occlusion_only = join_phi_fields
+        .values()
+        .chain(direct_live_outs.iter().map(|(_, f)| f))
+        .all(|f| matches!(f, HitField::Status { .. } | HitField::Const(_)));
+    let ray_flags = if occlusion_only {
+        ray_flags | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH
+    } else {
+        ray_flags
+    };
+
     Some(TraceRegion {
         header,
         join,

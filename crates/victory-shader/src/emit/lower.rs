@@ -519,6 +519,9 @@ struct Lower<'a> {
     traverse_join_vals: HashMap<Value, (V, usize)>,
     /// `rq_done` DXIL block emitted for each replaced region, keyed by its `header` IR block.
     traverse_done: HashMap<usize, usize>,
+    /// Last `glass_query` (`indices == false`) handle in the current IR block,
+    /// keyed by `usize::from(marker.near)`: `(guard, mask, origin, direction, extent, rq)`.
+    last_glass_rq: [Option<(Option<V>, V, [V; 3], [V; 3], V, V)>; 2],
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -2331,6 +2334,7 @@ impl<'a> Lower<'a> {
             traverse: traverse::TraversePlan::analyze(p, x.st, x.res, &x.native.code),
             traverse_join_vals: HashMap::new(),
             traverse_done: HashMap::new(),
+            last_glass_rq: [None; 2],
         }
     }
 
@@ -3008,6 +3012,7 @@ impl<'a> Lower<'a> {
             }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.last_glass_rq = [None; 2];
             if let Some(region) = self.traverse.by_header.get(&b).cloned() {
                 self.emit_traverse(&region)
                     .map_err(|w| unsupported(p.blocks[b].offset, w))?;

@@ -116,6 +116,7 @@ pub(super) fn sopp(op: u32, at: usize, target: usize) -> u32 {
 pub(super) const S_BRANCH: u32 = 2;
 pub(super) const S_CBRANCH_SCC1: u32 = 5;
 pub(super) const S_CBRANCH_VCCNZ: u32 = 7;
+pub(super) const S_CBRANCH_EXECZ: u32 = 8;
 
 /// `s_cmp_lg_u32 s0, s1`.
 pub(super) fn s_cmp_lg(s0: u32, s1: u32) -> u32 {
@@ -189,10 +190,17 @@ fn arm(w: &mut Vec<u32>) {
     for k in 0..3 {
         w.push(v_mov(DIRECTION + 3 + k, ZERO));
     }
-    w.extend(marker(HIT_FAR, RAY, TTMP0));
-    w.extend(marker(IDS_FAR, RAY, TTMP0 + 4));
+    w.push(v_mov(HIT_NEAR, ZERO));
+    w.push(v_mov(HIT_FAR, ZERO));
+    // Near structure (t354): only for lanes not in s3 (L2/L4).
+    w.push(sop2(S_ANDN2, EXEC_LO, S54, S3));
+    let br_near = w.len();
+    w.push(0);
     w.extend(marker(HIT_NEAR, RAY, TTMP0 + 8));
     w.extend(marker(IDS_NEAR, RAY, TTMP0 + 12));
+    let skip_near = w.len();
+    w[br_near] = sopp(S_CBRANCH_EXECZ, 4 * br_near, 4 * skip_near);
+    w.push(s_mov(EXEC_LO, S54));
     // ttmp2: the second structure hit; ttmp0: lanes that take it (not s3).
     w.push(vopc(V_CMP_NE_U32, ZERO, HIT_NEAR));
     w.push(s_mov(TTMP0 + 2, VCC_LO));
@@ -203,6 +211,15 @@ fn arm(w: &mut Vec<u32>) {
     w.push(sop2(S_ANDN2, TTMP0 + 1, VCC_LO, S3));
     w.push(sop2(S_ANDN2, TTMP0 + 1, TTMP0 + 1, TTMP0 + 2));
     w.push(sop2(S_OR, TTMP0 + 1, TTMP0 + 1, S3));
+    // Far structure (t355): only for lanes needing far (ttmp1).
+    w.push(sop2(S_AND, EXEC_LO, S54, TTMP0 + 1));
+    let br_far = w.len();
+    w.push(0);
+    w.extend(marker(HIT_FAR, RAY, TTMP0));
+    w.extend(marker(IDS_FAR, RAY, TTMP0 + 4));
+    let skip_far = w.len();
+    w[br_far] = sopp(S_CBRANCH_EXECZ, 4 * br_far, 4 * skip_far);
+    w.push(s_mov(EXEC_LO, S54));
     // Materials: contribution + geometry.
     w.push(vop2(
         V_ADD_NC_U32,

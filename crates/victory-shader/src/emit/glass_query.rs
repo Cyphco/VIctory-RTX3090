@@ -38,14 +38,29 @@ impl<'a> Lower<'a> {
             SLOT_TLAS
         };
         let zero = self.s.m.i32(0);
+        let key = (guard, mask, origin, direction, extent);
+        let slot_idx = usize::from(marker.near);
+        let reused_rq = if marker.indices {
+            self.last_glass_rq[slot_idx]
+                .as_ref()
+                .filter(|&&(g, m, o, d, e, _)| (g, m, o, d, e) == key)
+                .map(|t| t.5)
+        } else {
+            None
+        };
+        let rq = match reused_rq {
+            Some(rq) => rq,
+            None => self.s.ray_query(self.cur, CULL_NON_OPAQUE),
+        };
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let rq = self.s.ray_query(c, CULL_NON_OPAQUE);
-        let flags = self.s.m.i32(0);
-        let tmin = self.s.m.f32(0);
-        self.s
-            .trace_ray_inline(c, rq, slot, flags, mask, origin, tmin, direction, extent);
-        let _ = self.s.ray_query_proceed(c, rq);
+        if reused_rq.is_none() {
+            let flags = self.s.m.i32(0);
+            let tmin = self.s.m.f32(0);
+            self.s
+                .trace_ray_inline(c, rq, slot, flags, mask, origin, tmin, direction, extent);
+            let _ = self.s.ray_query_proceed(c, rq);
+        }
         let status = self.s.ray_query_committed_status(c, rq);
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(c, pred::EQ, status, one);
@@ -79,6 +94,9 @@ impl<'a> Lower<'a> {
         };
         let inside: Vec<(V, V)> = words.iter().map(|&w| (w, zero)).collect();
         let out = self.end_guarded(gate, &inside);
+        if !marker.indices {
+            self.last_glass_rq[slot_idx] = Some((guard, mask, origin, direction, extent, rq));
+        }
         for (k, &r) in out.iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }

@@ -97,8 +97,8 @@ fn the_split_goes_to_the_region_and_the_region_decodes() {
         .map(|i| i.text(false))
         .collect();
     assert_eq!(markers.len(), 4, "{markers:?}");
-    for (k, m) in markers.iter().enumerate() {
-        assert!(m.contains(&format!("ttmp[{}:{}]", 4 * k, 4 * k + 3)), "{m}");
+    for (m, reg_base) in markers.iter().zip([8, 12, 0, 4]) {
+        assert!(m.contains(&format!("ttmp[{reg_base}:{}]", reg_base + 3)), "{m}");
     }
     let last = region.last().expect("a region");
     assert_eq!(last.text(false), "s_branch label_9024");

@@ -19,6 +19,10 @@ use super::Triangles;
 
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE`.
 pub(super) const ALLOW_UPDATE: u32 = 0x1;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE`.
+const PREFER_FAST_TRACE: u32 = 0x4;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD`.
+const PREFER_FAST_BUILD: u32 = 0x8;
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE`.
 pub(super) const PERFORM_UPDATE: u32 = 0x20;
 /// The build flags DXR knows besides the update ones (fast trace, fast
@@ -79,6 +83,9 @@ pub(super) fn host_flags(title_flags: u32, refit: bool) -> u32 {
         base | ALLOW_UPDATE | PERFORM_UPDATE
     } else if on() && asked(title_flags) {
         base | ALLOW_UPDATE
+    } else if (title_flags & ALLOW_UPDATE == 0) && !asked(title_flags) {
+        // Static non-updatable structures are built once and traced many times.
+        (base & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
     } else {
         base
     }
@@ -163,6 +170,17 @@ mod tests {
         // flags, as before the switch.
         assert_eq!(host_flags(0x20 | 0x4, false), 0x4);
         assert_eq!(host_flags(0x21, false), 0x1);
+    }
+
+    #[test]
+    fn static_builds_upgrade_to_fast_trace() {
+        assert_eq!(host_flags(0, false), PREFER_FAST_TRACE);
+        assert_eq!(host_flags(PREFER_FAST_BUILD, false), PREFER_FAST_TRACE);
+        assert_eq!(
+            host_flags(ALLOW_UPDATE | PREFER_FAST_BUILD, false),
+            ALLOW_UPDATE | PREFER_FAST_BUILD
+        );
+        assert_eq!(host_flags(0x20 | 0x4, true), 0x4 | ALLOW_UPDATE | PERFORM_UPDATE);
     }
 
     #[test]

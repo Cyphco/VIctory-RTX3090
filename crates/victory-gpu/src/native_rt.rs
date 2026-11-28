@@ -135,6 +135,70 @@ static LATEST_TLAS_VA: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_DEST: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
 static LATEST_TLAS_FRAME: AtomicU64 = AtomicU64::new(0);
+static AUDIT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Default)]
+struct Audit {
+    groups: HashMap<(u32, u32, bool, u32, bool), u64>,
+    top_blas: Vec<(u64, u64, u32, u32, u64, u32, u32, bool, u32)>,
+    tlas: HashMap<u64, (u32, u32, u64, u64, u64, u64)>,
+}
+
+static AUDIT: Mutex<Option<Audit>> = Mutex::new(None);
+
+fn audit_blas(dest: u64, title_flags: u32, active: &[&Triangles]) {
+    if AUDIT_DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut guard = AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let audit = guard.get_or_insert_with(Audit::default);
+    for g in active {
+        *audit
+            .groups
+            .entry((
+                g.vertex_format,
+                g.index_format,
+                g.opaque,
+                title_flags,
+                g.transform != 0,
+            ))
+            .or_default() += 1;
+        let total = u64::from(g.index_count) + u64::from(g.vertex_count);
+        audit.top_blas.push((
+            total,
+            dest,
+            g.vertex_format,
+            g.index_format,
+            g.stride,
+            g.vertex_count,
+            g.index_count,
+            g.opaque,
+            title_flags,
+        ));
+    }
+    audit.top_blas.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    audit.top_blas.truncate(3);
+}
+
+fn audit_tlas(dest: u64, count: u32, title_flags: u32, raw: &[u8]) {
+    if AUDIT_DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let (mut m0, mut mff, mut moth, mut fnz) = (0u64, 0u64, 0u64, 0u64);
+    for inst in raw.chunks_exact(INSTANCE_SIZE) {
+        match inst[INSTANCE_MASK_AT + 3] {
+            0 => m0 += 1,
+            0xff => mff += 1,
+            _ => moth += 1,
+        }
+        if inst[INSTANCE_FLAGS_AT] != 0 {
+            fnz += 1;
+        }
+    }
+    let mut guard = AUDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let audit = guard.get_or_insert_with(Audit::default);
+    audit.tlas.insert(dest, (count, title_flags, m0, mff, moth, fnz));
+}
 
 /// GPU virtual address of the primary (largest non-empty) host DXR 1.1 TLAS
 /// for generic `traverse.rs` fallback binding to `SLOT_TLAS`.
@@ -551,6 +615,7 @@ fn build_one(
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            audit_blas(*dest, *f, &active);
             for g in active {
                 let ib_len = u64::from(g.index_count) * index_size(g.index_format);
                 let vb_len = u64::from(g.vertex_count) * g.stride;
@@ -629,6 +694,7 @@ fn build_one(
                 SKIPPED.fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            audit_tlas(*dest, *count, *f, &raw);
             let missing = retarget_instances(&mut raw, |title| {
                 store.by_title.get_mut(&title).map_or(0, |s| {
                     s.used = frame;
@@ -775,6 +841,19 @@ fn build_one(
             ScratchAccelerationStructureData: scratch.buffer.GetGPUVirtualAddress() + scratch_at,
         }
     };
+    #[cfg(feature = "diagnostics")]
+    host.note_op(|| {
+        let kind = match (top, refit) {
+            (false, false) => "bvh_build_bottom",
+            (false, true) => "bvh_refit_bottom",
+            (true, false) => "bvh_build_top",
+            (true, true) => "bvh_refit_top",
+        };
+        format!(
+            "{kind} [native_rt {kind}] dest={dest:#x} descs={}",
+            inputs.NumDescs
+        )
+    });
     // SAFETY: an open list; the description names live buffers.
     unsafe { l4.BuildRaytracingAccelerationStructure(&desc, None) };
     if batch.is_none() {
@@ -890,6 +969,17 @@ fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 
 /// Every 5 s: what was built since.
 fn summary(kept: usize) {
+    if kept >= 250 && !AUDIT_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if let Some(audit) = AUDIT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            tracing::info!(
+                kept,
+                groups = ?audit.groups,
+                top3_blas = ?audit.top_blas,
+                tlas = ?audit.tlas,
+                "native bvh: one-time BLAS/TLAS geometry and flag audit"
+            );
+        }
+    }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
