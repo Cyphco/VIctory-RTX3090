@@ -7907,6 +7907,22 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        if let Some(Step::Refresh(prev, prev_addr, prev_len)) = deferred.copies.last_mut()
+            && std::sync::Arc::ptr_eq(prev, shadow)
+        {
+            let prev_end = *prev_addr + *prev_len;
+            let end = address + len;
+            if *prev_addr <= address && end <= prev_end {
+                return;
+            }
+            if address <= prev_end && *prev_addr <= end {
+                let new_start = (*prev_addr).min(address);
+                let new_end = prev_end.max(end);
+                *prev_addr = new_start;
+                *prev_len = new_end - new_start;
+                return;
+            }
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
@@ -8848,6 +8864,8 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// Last matching `(key, from, to)` entry from `ahead` for fast `Batch::add`.
+    last_ahead: (usize, usize, usize),
     /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (zero alloc).
     ahead_snap: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
@@ -9174,6 +9192,7 @@ impl Batch {
         self.placed.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.last_ahead = (0, 0, 0);
         self.ahead_snap.clear();
         self.front = false;
         self.spans.clear();
@@ -9233,10 +9252,23 @@ impl Batch {
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
     }
 
+    /// Whether `self.ahead` already covers `[address, end)` for copy `key`,
+    /// caching the last hit in `self.last_ahead`.
+    fn ahead_covers(&mut self, key: usize, address: usize, end: usize) -> bool {
+        if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
+            return true;
+        }
+        if let Some(&(from, to)) = self.ahead.get(&key) {
+            self.last_ahead = (key, from, to);
+            return from <= address && end <= to;
+        }
+        false
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.ahead_covers(key, address, end) {
             return;
         }
         match self.index.get(&key) {
@@ -9311,6 +9343,7 @@ impl Batch {
         // is in front of all the steps was, up to here.)
         if !self.front {
             self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.last_ahead = (0, 0, 0);
         }
         // What the shaders write makes every later occurrence of a set add
         // this copy again, as the plain refreshes did, and anything that
@@ -9365,6 +9398,7 @@ impl Batch {
         match over {
             Some(ranges) if lean::title_write_range() && !self.range_off => {
                 let dropped = keep_outside(&mut self.ahead, ranges);
+                self.last_ahead = (0, 0, 0);
                 lean::retained(self.ahead.len(), dropped);
                 if lean::title_write_check() {
                     // Remember what stays, and whether it had nothing new:
@@ -9387,6 +9421,7 @@ impl Batch {
             }
             _ => {
                 self.ahead.clear();
+                self.last_ahead = (0, 0, 0);
                 self.sets.dropped_all();
             }
         }
@@ -9418,6 +9453,7 @@ impl Batch {
                 );
             }
             self.ahead.remove(&(std::sync::Arc::as_ptr(&shadow) as usize));
+            self.last_ahead = (0, 0, 0);
             self.sets.dropped(from, to);
             self.range_off = true;
         }
@@ -9474,6 +9510,7 @@ impl Batch {
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        self.last_ahead = (0, 0, 0);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         lean::flushed(lean::Cause::Front, spans.len());
@@ -9579,6 +9616,7 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        self.last_ahead = (0, 0, 0);
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         let small = due.len() <= 256;
@@ -12952,6 +12990,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             list.close();
             list.reset();
         }
+    }
+
+    #[test]
+    fn batch_last_ahead_cache_resets_when_invalidated() {
+        let mut batch = super::Batch::default();
+        let key = 0x1000usize;
+        batch.ahead.insert(key, (100, 300));
+        assert!(batch.ahead_covers(key, 120, 200));
+        assert_eq!(batch.last_ahead, (key, 100, 300));
+        assert!(batch.ahead_covers(key, 100, 300));
+        assert!(!batch.ahead_covers(key, 90, 300));
+
+        batch.ahead.remove(&key);
+        batch.last_ahead = (0, 0, 0);
+        assert!(!batch.ahead_covers(key, 120, 200));
     }
 }
 

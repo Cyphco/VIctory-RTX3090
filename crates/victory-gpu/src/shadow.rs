@@ -850,7 +850,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Arc<Vec<(usize, usiz
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
+                let gap = if !shadow.written() && !shadow.changes_only.load(Ordering::Relaxed) {
+                    card_coalesce_gap()
+                } else {
+                    0
+                };
+                let ranges = Arc::new(joined_with_gap(std::mem::take(&mut *dirty), gap));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -1085,15 +1090,34 @@ mod overlapping_tests {
     }
 }
 
+/// Maximum gap (in bytes) bridged when coalescing dirty ranges for
+/// non-shader-written card buffers (`VICTORY_CARD_COALESCE_GAP=<n>`, default
+/// 256, 0 disables, capped at 4096).
+fn card_coalesce_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_CARD_COALESCE_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+            .min(4096)
+    })
+}
+
 /// Ranges in order, those that overlap or touch as one.
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+fn joined(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    joined_with_gap(ranges, 0)
+}
+
+/// Ranges in order, bridging gaps of at most `gap` bytes.
+fn joined_with_gap(mut ranges: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
         match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            Some(last) if from <= last.1.saturating_add(gap) => last.1 = last.1.max(to),
             _ => out.push((from, to)),
         }
     }
@@ -7703,5 +7727,20 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod card_coalesce_tests {
+    use super::{joined, joined_with_gap};
+
+    #[test]
+    fn joined_with_gap_bridges_small_gaps_without_merging_large_ones() {
+        let input = vec![(0, 64), (128, 192), (448, 512), (900, 960), (2000, 2064)];
+        assert_eq!(joined(input.clone()), input);
+        assert_eq!(
+            joined_with_gap(input, 256),
+            vec![(0, 512), (900, 960), (2000, 2064)]
+        );
     }
 }
