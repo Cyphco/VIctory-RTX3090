@@ -7089,15 +7089,6 @@ impl<'a> Lower<'a> {
                     (self.s.m.bin(c, Bin::And, old, nb), None)
                 }
             }
-            "s_pack_ll_b32_b16" => {
-                // low half of the first source, then the low half of the second
-                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let low = self.s.m.i32(0xFFFF);
-                let k16 = self.s.m.i32(16);
-                let a = self.s.m.bin(c, Bin::And, a, low);
-                let b = self.s.m.bin(c, Bin::Shl, b, k16);
-                (self.s.m.bin(c, Bin::Or, a, b), None)
-            }
             "s_bfm_b32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let k31 = self.s.m.i32(31);
@@ -8918,7 +8909,8 @@ impl<'a> Lower<'a> {
                 // that take their sources by `fsrc` and `src`; a lane the row or bank mask
                 // (or the row's edge) leaves out has no defined bit to give.
                 Some(d) if rest.ends_with("_f32") || rest.ends_with("_u32") || rest.ends_with("_i32") => {
-                    self.dpp(inst, d).and_then(|(x, enable)| {
+                    let guard = self.guard(b, i)?;
+                    self.dpp(inst, d, guard).and_then(|(x, enable)| {
                         if enable.is_some() || matches!(d, Dpp::Row { row_mask, bank_mask, .. } if row_mask != 0xF || bank_mask != 0xF) {
                             return Err("a compare with DPP lanes left out");
                         }
