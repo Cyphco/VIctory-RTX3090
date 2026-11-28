@@ -785,9 +785,28 @@ impl<T> HeapRanges<T> {
         }
     }
 
+    #[inline]
+    fn has(&self, slot: u32) -> bool {
+        self.index.get(slot as usize).is_some_and(|&idx| idx != u32::MAX)
+    }
+
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
+        if parts == 0 {
+            return;
+        }
+        if self.dense.len().saturating_mul(parts as usize) < self.index.len() {
+            let mut i = self.dense.len();
+            while i > 0 {
+                i -= 1;
+                let slot = self.dense[i].0;
+                if slot % parts == part {
+                    self.remove(slot as usize);
+                }
+            }
+            return;
+        }
         let mut slot = part as usize;
         let step = parts as usize;
         while slot < self.index.len() {
@@ -826,14 +845,28 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.is_none(slot), "slot {slot} not forgotten");
+                assert!(ranges.is_none(slot) && !ranges.has(slot), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
+                assert!(ranges.has(slot));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
         }
         assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
         ranges.set(3, None);
+        assert!(!ranges.has(3));
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+        ranges.forget_part(2, 5);
+        for slot in (0..SLOTS).step_by(3) {
+            let expected = slot != 3 && slot % 5 != 2;
+            assert_eq!(ranges.has(slot), expected, "slot {slot}");
+        }
+        // Sparse heap case: high slot index with very few active entries.
+        ranges.clear();
+        ranges.set(500_000, Some(((), 1, 2)));
+        assert!(ranges.has(500_000));
+        ranges.forget_part(500_000 % parts, parts);
+        assert!(!ranges.has(500_000));
+        assert_eq!(ranges.ranges().count(), 0);
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -1293,14 +1326,24 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
     };
-    // Some slots at a time, on several threads.
+    // Some slots at a time, on several threads. Skip pushing no-op `None`
+    // updates for slots not currently present in `ranges`.
     const AT_A_TIME: usize = 256;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-    crate::land::each_view(false, parts.len(), &|n| {
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
-        let _ = found[n].set(looked);
-    });
+    {
+        let ranges_ref: &HeapRanges<_> = ranges;
+        crate::land::each_view(false, parts.len(), &|n| {
+            let mut looked = Vec::new();
+            for &index in parts[n] {
+                let res = look(index);
+                if res.is_some() || ranges_ref.has(index) {
+                    looked.push((index, res));
+                }
+            }
+            let _ = found[n].set(looked);
+        });
+    }
     if alive
         && let Some(why) = crate::descriptor::host::device_removed()
         && !GONE.swap(true, Ordering::Relaxed)
@@ -1322,14 +1365,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+    // Per host copy, the span its picked views cover (borrow `&Arc<Shadow>`
+    // to avoid cloning/dropping an `Arc` per active copy).
+    let mut spans: crate::host::ByCopy<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+        let span = spans.entry(key).or_insert((shadow, *from, *to));
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
     }
@@ -1362,7 +1406,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                 next_unwatched.insert(id, (frame, from, to));
             }
             let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
+            found.push((shadow.clone(), from, end));
         }
         *unwatched = next_unwatched;
     } else {
@@ -1371,7 +1415,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         for (_, (shadow, from, to)) in spans {
             let end = to.min(from + shadow.left(from));
-            found.push((shadow, from, end));
+            found.push((shadow.clone(), from, end));
         }
     }
     drop(kept);
