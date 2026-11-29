@@ -467,28 +467,70 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// Ranges of one submission closer than this are asked about together
+/// (`VICTORY_ASK_NEAR`, on: 512 KiB; `0`: 8 MiB, as before).
+fn ahead_gap() -> usize {
+    #[cfg(test)]
+    if let Some(near) = NEAR_IN_TEST.get() {
+        return if near { NEAR_GAP } else { WIDE_GAP };
+    }
+    if crate::toggled!("VICTORY_ASK_NEAR") { NEAR_GAP } else { WIDE_GAP }
+}
+
+const NEAR_GAP: usize = (512 << 10) / PAGE;
+const WIDE_GAP: usize = (8 << 20) / PAGE;
+
+#[cfg(test)]
+thread_local! {
+    /// [`ahead_gap`], for what this thread asks.
+    static NEAR_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the last frame line: KiB submissions' askings covered that nobody
+/// asked for (between ranges asked about together).
+#[cfg(feature = "diagnostics")]
+static BETWEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds a note of pages `[first, last)` to `out`: with the first, room for as
+/// many as there can be, or a first piece of a long range's.
+fn put_note(out: &mut Vec<(usize, u64)>, note: (usize, u64), first: usize, last: usize) {
+    if out.capacity() == 0 {
+        out.reserve(last.saturating_sub(first).clamp(1, 128));
+    }
+    out.push(note);
+}
+
+/// `ranges` (page ranges) without those that lie in another: what is left to
+/// ask about one by one.
+fn not_in_another(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    // By start, the longer first: what lies in another lies in one before it.
+    ranges.sort_unstable_by_key(|r| (r.0, std::cmp::Reverse(r.1)));
+    let mut furthest = 0;
+    ranges.retain(|r| {
+        let new = r.1 > furthest;
+        furthest = furthest.max(r.1);
+        new
+    });
+    ranges
+}
+
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
-/// then answers from the journal until [`ask_ahead_done`]. The world's
-/// submissions refresh thousands of host copies (6,664 askings a frame,
-/// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
-/// left to `writes`.
+/// then answers from the journal until [`ask_ahead_done`]. Ranges that are not
+/// write-watched, or lie alone, are left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    pieces.extend(
+        ranges
+            .iter()
+            // Not view memory known by its bits: the kernel would refuse the
+            // asking (and, asked together with others, theirs).
+            .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))),
+    );
     if pieces.len() < 2 {
         return;
     }
@@ -500,17 +542,28 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let gap = ahead_gap();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
+        #[cfg(feature = "diagnostics")]
+        let mut between = 0;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
+            #[cfg(feature = "diagnostics")]
+            {
+                between += pieces[k].0.saturating_sub(last);
+            }
             last = last.max(pieces[k].1);
             k += 1;
+        }
+        #[cfg(feature = "diagnostics")]
+        if k - i > 1 {
+            BETWEEN.fetch_add((between * (PAGE >> 10)) as u64, Ordering::Relaxed);
         }
         ask_run(&pieces[i..k], &mut asked, &mut written);
         i = k;
@@ -728,18 +781,23 @@ pub(crate) fn ask_line(frames: f64) {
     let total = ASK_ONCE[1].swap(0, Ordering::Relaxed);
     let kernel_calls = ASK_ONCE[2].swap(0, Ordering::Relaxed);
     let kernel = ASK_ONCE[3].swap(0, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let between = BETWEEN.swap(0, Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let between = 0u64;
     if calls == 0 {
         return;
     }
     let frames = frames.max(1.0);
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     tracing::info!(
-        "asking once per submission, per frame: {:.0} askings in {:.2} ms, of which {:.2} ms in {:.0} kernel calls and {:.2} ms elsewhere (the ranges held, the journal's locks, noting the answer)",
+        "asking once per submission, per frame: {:.0} askings in {:.2} ms, of which {:.2} ms in {:.0} kernel calls and {:.2} ms elsewhere; {:.1} MB between ranges (VICTORY_ASK_NEAR)",
         calls as f64 / frames,
         ms(total),
         ms(kernel),
         kernel_calls as f64 / frames,
         ms(total.saturating_sub(kernel)),
+        between as f64 / 1024.0 / frames,
     );
 }
 
@@ -757,14 +815,18 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
+    let mut candidates = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
+        if !ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            candidates.push((first, last));
+        }
+    }
+    for (first, last) in not_in_another(candidates) {
+        if let Some(pages) = kernel_written(first, last) {
             written.extend(pages);
             ahead.push((first, last));
         }
@@ -890,10 +952,13 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| {
+        let mut out = Vec::new();
+        for (&p, &w) in j.written.range(first..last) {
+            put_note(&mut out, (p, w), first, last);
+        }
+        (j.ahead_asked, out)
+    })
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -909,7 +974,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        for (&p, &w) in j.written.range(first..last) {
+            put_note(&mut out, (p, w), first, last);
+        }
+        out
+    };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -5632,5 +5703,122 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+}
+
+/// What a submission asks about together ([`ahead_gap`]).
+#[cfg(test)]
+mod near_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::*;
+
+    static ONE: Mutex<()> = Mutex::new(());
+
+    fn rng(seed: &mut u64, n: usize) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as usize % n.max(1)
+    }
+
+    #[test]
+    fn ranges_in_another_are_left_out_and_no_others() {
+        assert_eq!(
+            not_in_another(vec![(5, 9), (1, 4), (5, 7), (1, 4), (2, 3), (6, 12), (12, 13)]),
+            [(1, 4), (5, 9), (6, 12), (12, 13)]
+        );
+        let mut seed = 5;
+        for _ in 0..2000 {
+            let all: Vec<(usize, usize)> = (0..rng(&mut seed, 12))
+                .map(|_| {
+                    let a = rng(&mut seed, 30);
+                    (a, a + 1 + rng(&mut seed, 9))
+                })
+                .collect();
+            let kept = not_in_another(all.clone());
+            assert!(all.iter().all(|r| kept.iter().any(|k| k.0 <= r.0 && r.1 <= k.1)), "{all:?} {kept:?}");
+            assert!(kept.iter().all(|k| all.contains(k)));
+            assert!(
+                kept.iter()
+                    .enumerate()
+                    .all(|(i, k)| kept.iter().enumerate().all(|(j, o)| i == j || !(o.0 <= k.0 && k.1 <= o.1)))
+            );
+        }
+    }
+
+    fn rounds(near: bool, lose: bool, seed: u64) -> usize {
+        const N: usize = 24 << 20;
+        NEAR_IN_TEST.set(Some(near));
+        // SAFETY: fresh reservations, given back at the end.
+        let of = || unsafe { VirtualAlloc(std::ptr::null(), N, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) } as usize;
+        let memory = [of(), of()];
+        assert!(memory.iter().all(|&m| m != 0));
+        struct Copy {
+            at: usize,
+            pages: usize,
+            held: Vec<u8>,
+            taken: Vec<u64>,
+        }
+        let mut seed = seed;
+        let mut copies: Vec<Copy> = (0..40)
+            .map(|_| {
+                let pages = 1 + rng(&mut seed, 24);
+                let first = rng(&mut seed, N / PAGE - pages);
+                Copy {
+                    at: memory[rng(&mut seed, 2)] + first * PAGE,
+                    pages,
+                    held: vec![0; pages * 16],
+                    taken: vec![0; pages],
+                }
+            })
+            .collect();
+        let mut wrong = 0;
+        for round in 1..120u32 {
+            for _ in 0..1 + rng(&mut seed, 40) {
+                let at = memory[rng(&mut seed, 2)] + rng(&mut seed, N / 4096) * 4096;
+                // SAFETY: inside the reservations.
+                unsafe { (at as *mut u8).write_volatile(1 + (round % 250) as u8) };
+            }
+            let some: Vec<usize> = (0..copies.len()).filter(|_| rng(&mut seed, 4) == 0).collect();
+            let ranges: Vec<(usize, usize)> = some.iter().map(|&i| (copies[i].at, copies[i].at + copies[i].pages * PAGE)).collect();
+            if lose {
+                // SAFETY: as above.
+                unsafe { ResetWriteWatch(memory[0] as *const _, N) };
+            }
+            ask_once(&ranges);
+            for &i in &some {
+                let c = &mut copies[i];
+                let (now, notes) = writes(c.at, c.at + c.pages * PAGE, false).expect("write-watched");
+                for (page, w) in notes {
+                    let k = page - c.at / PAGE;
+                    if w > c.taken[k] {
+                        for part in 0..16 {
+                            // SAFETY: as above.
+                            c.held[k * 16 + part] = unsafe { ((c.at + k * PAGE + part * 4096) as *const u8).read_volatile() };
+                        }
+                        c.taken[k] = now;
+                    }
+                }
+                // SAFETY: as above.
+                let is = (0..c.pages * 16).all(|k| c.held[k] == unsafe { ((c.at + k * 4096) as *const u8).read_volatile() });
+                wrong += usize::from(!is);
+            }
+            ask_once_end();
+            ask_ahead_done();
+        }
+        NEAR_IN_TEST.set(None);
+        for m in memory {
+            // SAFETY: the reservations made above.
+            unsafe { VirtualFree(m as *mut _, 0, MEM_RELEASE) };
+        }
+        wrong
+    }
+
+    #[test]
+    fn what_lies_between_the_ranges_asked_about_is_found_by_whoever_refreshes_it() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        for seed in 1..6 {
+            assert_eq!(rounds(true, false, seed), 0, "seed {seed}");
+            assert_eq!(rounds(false, false, seed), 0, "seed {seed}, as before");
+        }
+        assert!(rounds(true, true, 9) > 100, "the control");
     }
 }

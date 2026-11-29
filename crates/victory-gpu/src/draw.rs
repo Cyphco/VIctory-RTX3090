@@ -158,6 +158,9 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// While it does so before a bake draw whose textures are known: the
+    /// slots the run is for (`crate::bake`).
+    static PASS_SLOTS: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -539,6 +542,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Which of the parts the list is cut into at its waits
+    /// ([`State::replay`]) records now.
+    part: u32,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -1687,6 +1693,7 @@ impl State {
     /// Restore guest bindings after a list cut or an internal depth pass.
     /// The next draw or dispatch sets its pipeline, heaps and root arguments.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.part = self.part.wrapping_add(1);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2647,6 +2654,11 @@ impl State {
         if !list.first_use(gpu as usize | 1) {
             return Some(gpu);
         }
+        // The refreshes of the pass go to the first such list submitted in a
+        // frame, whichever began it.
+        if crate::host::aside::on() && crate::host::aside::sweep_first() {
+            list.picks_from(std::ptr::from_ref(heap) as usize);
+        }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
@@ -2664,7 +2676,7 @@ impl State {
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
-            list.refreshes_coming(move || {
+            list.refreshes_coming(at, move || {
                 crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
@@ -3129,13 +3141,31 @@ impl State {
                 }
             }
             let exact = bake_exact();
+            let picks = if exact && !first {
+                self.bake_picks(p, host.count())
+            } else {
+                crate::bake::Picks::All
+            };
+            let alone = matches!(picks, crate::bake::Picks::These(..));
+            let read = match picks {
+                crate::bake::Picks::These(slots, read) => {
+                    PASS_SLOTS.set(Some(slots));
+                    Some(read)
+                }
+                crate::bake::Picks::Watch(read) => Some(read),
+                crate::bake::Picks::All => None,
+            };
+            if let Some(read) = read {
+                list.defer_host(move || crate::bake::submitted(&read));
+            }
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
                 let run_pass = left > 0
-                    && (first
+                    && (alone
+                        || first
                         || !exact
                         || {
                             let (writes, noted) = host.texture_news();
@@ -3155,11 +3185,14 @@ impl State {
                             "a draw of the title's decoration bake: textures picked by index are uploaded synchronously first (VICTORY_BAKE_TEXTURES_MS=0: not)"
                         );
                     }
-                    BAKE_SERVED.store(0, Ordering::Relaxed);
+                    if !alone {
+                        BAKE_SERVED.store(0, Ordering::Relaxed);
+                    }
                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     PASS_BUDGET.set(None);
                 }
+                PASS_SLOTS.set(None);
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
@@ -3180,10 +3213,11 @@ impl State {
                 host.texture_views_remade();
                 host.texture_slots_flip();
                 drop(sync.keep);
-                if run_pass && served && exact {
+                if run_pass && served && exact && !alone {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                crate::bake::took(alone, began.elapsed());
                 return;
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
@@ -3192,11 +3226,13 @@ impl State {
             crate::texture::BAKING.set(false);
             let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
             if left == 0 {
+                PASS_SLOTS.set(None);
                 return;
             }
-            if !first && exact {
+            if !alone && !first && exact {
                 let (writes, noted) = host.texture_news();
                 if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
+                    PASS_SLOTS.set(None);
                     return;
                 }
             }
@@ -3206,7 +3242,9 @@ impl State {
             let _ = self.heap_textures(list, heap, host, None);
             crate::texture::BAKING.set(false);
             PASS_BUDGET.set(None);
+            PASS_SLOTS.set(None);
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+            crate::bake::took(alone, began.elapsed());
             return;
         }
         let budget = if first && early_ms > 0 {
@@ -3218,6 +3256,34 @@ impl State {
         PASS_BUDGET.set(Some((budget.0, budget.1, false)));
         let _ = self.heap_textures(list, heap, host, None);
         PASS_BUDGET.set(None);
+    }
+
+    /// The slots a draw of the decoration bake samples, of a heap of `count`
+    /// (`crate::bake`): from the constant buffer and the decorations its pixel
+    /// shader reads through tables.
+    fn bake_picks(&self, p: &HostPipeline, count: u32) -> crate::bake::Picks {
+        let range = |t: &crate::pipeline::Translated, kind: ResourceType, stride: u32| {
+            let mut of = t.used.iter().filter(|u| u.kind == kind && u.root == RootType::Table && u.stride == stride);
+            let u = of.next().filter(|_| of.next().is_none())?;
+            let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else {
+                return None;
+            };
+            match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)? {
+                View::Constant(address, size) if kind == ResourceType::Cbv => Some((address, u64::from(size))),
+                view if kind == ResourceType::Srv => crate::descriptor::host::buffer_range(&view),
+                _ => None,
+            }
+        };
+        let stage = p
+            .stages
+            .iter()
+            .find(|s| BAKE_PIXEL_SHADERS.iter().any(|h| s.shader.is(h)));
+        let of = stage.map(|stage| {
+            let t = stage.translated();
+            (range(t, ResourceType::Cbv, 0), range(t, ResourceType::Srv, crate::bake::RECORD))
+        });
+        let (constants, records) = of.unwrap_or_default();
+        crate::bake::picks(constants, records, count)
     }
 
     /// The queue's side of the card accounting line
@@ -3401,12 +3467,21 @@ impl State {
             before(0, || host.texture_slots_waiting(frame));
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let picked = if baking { PASS_SLOTS.take() } else { None };
+        let of_a_bake = picked.is_some();
         // (And what the queue knew of each, `known`: see `Tells`.)
-        let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        let (mut due, mut known, census) = if let Some(slots) = picked {
+            before(2, || {
+                let (due, census) = host.texture_slots_due_of(&slots, frame + BAKE_AHEAD[0]);
+                let known = vec![None; due.len()];
+                (due, known, census)
+            })
+        } else {
+            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }))
+        };
         // (Those that are due later after all that are due.)
         let on_time = due.len();
-        if baking {
+        if baking && !of_a_bake {
             before(2, || {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
                 static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -3945,7 +4020,7 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
-        if sync.is_none() && baking && served {
+        if sync.is_none() && baking && served && !of_a_bake {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
         let took = began.elapsed().as_nanos() as u64;
@@ -4892,7 +4967,12 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            let part = self.part;
+            if let Some(known) = self
+                .fresh_tables
+                .get_mut(&key)
+                .filter(|known| known.part == part || !made_before_a_cut(crate::toggled!("VICTORY_CUT_TABLES")))
+            {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -4952,7 +5032,15 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    part,
+                    epoch: 0,
+                    ready: Vec::new(),
+                },
+            );
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -6250,12 +6338,25 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
+    /// The part of the list it was made in ([`State::part`]).
+    part: u32,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Since the last frame-rate line: draws and dispatches whose table was made
+/// in a part of their list ahead of a cut.
+pub(crate) static CUT_TABLES: AtomicU64 = AtomicU64::new(0);
+
+/// A draw's table was made by a part of its list ahead of a cut: whether it is
+/// made again (`VICTORY_CUT_TABLES`, on; `0`: used as it is, as before).
+fn made_before_a_cut(again: bool) -> bool {
+    CUT_TABLES.fetch_add(1, Ordering::Relaxed);
+    again
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

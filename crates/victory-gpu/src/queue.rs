@@ -1178,6 +1178,9 @@ extern "system" fn present(
     S_OK
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+static AB_WAS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
 /// Diagnostics: the title's present is over.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
@@ -1188,6 +1191,15 @@ fn frame_ends() {
             behind::leave();
         }
     });
+    let switches = ["VICTORY_LANE_PRIORITY", "VICTORY_LIST_PRIORITY", "VICTORY_LIST_OTHER"];
+    for (switch, was) in switches.into_iter().zip(&AB_WAS) {
+        if let Some(on) = crate::ab::pick(switch) {
+            let now = 1 + u32::from(on);
+            if was.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+                crate::cores::settle();
+            }
+        }
+    }
 }
 
 /// The frame a present shows, and the title's resource it shows.

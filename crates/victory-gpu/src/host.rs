@@ -1338,6 +1338,9 @@ pub(crate) struct HostList {
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
+    /// The heap (its address) whose views its shaders pick, and the place
+    /// among its steps where the first of them comes ([`aside::given`]).
+    picks: Mutex<Option<(usize, usize)>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
@@ -2762,6 +2765,10 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// The list's copies at their place so far ([`place::Placed`]) whose
+    /// source and destination are still as they left them
+    /// ([`place::Sources`]).
+    placed: place::Sources,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3206,6 +3213,18 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+std::thread_local! {
+    /// What this thread submits is a list of ours ([`Host::execute_own`]) that
+    /// needs no records of the title's heaps.
+    static OWN_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a present's copy goes to the card without a round of the heaps'
+/// records of its own (`VICTORY_PRESENT_ALONE`, on; `0`: with one, as before).
+fn own_needs_no_records() -> bool {
+    crate::toggled!("VICTORY_PRESENT_ALONE")
+}
+
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 pub(crate) const WHY_SYNC: usize = 2;
 const WHY_CARD_DONE: usize = 3;
@@ -3467,8 +3486,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     if written.is_empty() {
         return None;
     }
-    // Destinations of copies at their place, if a step reads them.
-    let mut placed: Vec<(usize, usize)> = Vec::new();
+    let mut has_placed = false;
     for list in runs {
         for step in &list.deferred().copies {
             match step {
@@ -3520,7 +3538,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 Step::Run(_) => return Some(WHY_RUN),
                 Step::Placed(p) => match p.waits(written) {
                     place::Waits::No => {}
-                    place::Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
+                    place::Waits::ForReaders => has_placed = true,
                     place::Waits::Yes => {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
@@ -3534,7 +3552,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
             }
         }
     }
-    (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
+    (has_placed && place::read_by(runs, written)).then_some(WHY_READ)
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -4295,14 +4313,17 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    aside::log(frames);
+    crate::bake::log();
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
-            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out              of what shaders wrote; {:.2} copies into textures out of what shaders wrote",
+            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.2} fills behind one in its list out of its source (VICTORY_PLACED_THROUGH)",
             t[0],
             t[1] / 1024.0,
             t[2],
             t[3],
+            t[4],
         );
     }
     card_steps::log(frames);
@@ -4761,6 +4782,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
+                picks: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
@@ -5930,7 +5952,10 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        OWN_LIST.set(own_needs_no_records());
+        let submitted = self.submit(&[list], &[], true);
+        OWN_LIST.set(false);
+        let Some((submitted, sent)) = submitted else {
             return 0;
         };
         let number = sent.number;
@@ -6191,12 +6216,19 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
+        // What the heap pass found for these lists, among their steps in
+        // submission order before anything looks at them.
+        for list in runs {
+            list.take_given();
+            list.take_coming();
+        }
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
-        let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
+        let own_alone = OWN_LIST.get();
+        let heaps_mark = if late && !own_alone { crate::heap_marks::needed() } else { 0 };
         // Else with [`heap_sync_first`]: the heaps' records begun now, beside
         // the planning of steps done on the card and the look at flights.
-        let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        let first_heaps = (late && !own_alone && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
@@ -6231,20 +6263,27 @@ impl Host {
         // as the round began here saw them; the first is not waited for.)
         // With a mark (`crate::heap_marks`): that round, unless the
         // submission waited for flights, whose landings came after it.
-        let heaps_synced = match first_heaps {
-            Some(first) if !waited_for_flights => {
-                HEAP_SYNC_FIRST[0].fetch_add(1, Ordering::Relaxed);
-                first
+        let heaps_synced = if own_alone {
+            if let Some(first) = first_heaps {
+                std::mem::forget(first);
             }
-            first => {
-                if let Some(first) = first {
-                    HEAP_SYNC_FIRST[1].fetch_add(1, Ordering::Relaxed);
-                    std::mem::forget(first);
+            crate::descriptor::SyncedHeaps::none()
+        } else {
+            match first_heaps {
+                Some(first) if !waited_for_flights => {
+                    HEAP_SYNC_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                    first
                 }
-                if heaps_mark != 0 && !waited_for_flights {
-                    crate::descriptor::begin_sync_heaps_after(heaps_mark)
-                } else {
-                    crate::descriptor::begin_sync_heaps()
+                first => {
+                    if let Some(first) = first {
+                        HEAP_SYNC_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                        std::mem::forget(first);
+                    }
+                    if heaps_mark != 0 && !waited_for_flights {
+                        crate::descriptor::begin_sync_heaps_after(heaps_mark)
+                    } else {
+                        crate::descriptor::begin_sync_heaps()
+                    }
                 }
             }
         };
@@ -7054,7 +7093,6 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7073,12 +7111,46 @@ impl HostList {
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
-    /// place among the list's steps; they are there when the list is closed.
-    pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
+    /// place among the list's steps; they are there when the list is submitted.
+    pub(crate) fn refreshes_coming(&self, heap: usize, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
         self.take_coming();
         let at = self.deferred().copies.len();
-        let coming = aside::begin(work);
+        let coming = aside::sweep(heap, work);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
+    }
+
+    /// A shader of the list picks views of the heap at `heap`, from this
+    /// place among its steps on.
+    pub(crate) fn picks_from(&self, heap: usize) {
+        let at = self.deferred().copies.len();
+        self.picks.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert((heap, at));
+    }
+
+    /// Where the list picks views of a heap: the refreshes it is given as it
+    /// is submitted ([`aside::given`]) are put among its steps, and the pass
+    /// it began is nothing apart.
+    fn take_given(&self) {
+        let Some((heap, at)) = self.picks.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let own = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let given = aside::given(heap, own.as_ref().map(|own| &own.1));
+        self.put_refreshes(at, &given);
+    }
+
+    /// Refreshes are put among the steps, at `at`.
+    fn put_refreshes(&self, at: usize, found: &[aside::Refresh]) {
+        if found.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        let at = at.min(deferred.copies.len());
+        deferred.copies.splice(
+            at..at,
+            found
+                .iter()
+                .map(|(shadow, from, to)| Step::Refresh(shadow.clone(), *from as usize, (*to - *from) as usize)),
+        );
     }
 
     /// The refreshes that were still to come are put among the steps.
@@ -7087,11 +7159,7 @@ impl HostList {
             return;
         };
         let found = coming.wait();
-        let mut deferred = self.deferred();
-        let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        self.put_refreshes(at, &found);
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -7197,6 +7265,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.recycle_read_backs();
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7849,12 +7918,14 @@ impl HostList {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
             if join_copies() {
                 *n += len;
+                deferred.placed.written(dst as usize, len);
                 return;
             }
         }
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
+        deferred.placed.written(dst as usize, len);
         deferred.title_written();
         self.changed_something();
     }
@@ -7862,9 +7933,26 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, None));
+        self.push_fill(dst, src, len, None);
+    }
+
+    /// A fill among the list's steps, out of the source of a copy at its
+    /// place in the list ahead of it if that put all its bytes
+    /// ([`place::Sources`]).
+    fn push_fill(&self, dst: *mut u8, src: *const u8, len: usize, to: Option<card_steps::FillTo>) {
+        let mut deferred = self.deferred();
+        let mut src = src as usize;
+        if let Some((from, through)) = deferred.placed.of(src, len) {
+            src = from;
+            let copy = deferred.copies.iter_mut().rev().find_map(|step| match step {
+                Step::Placed(p) if p.dst == through => Some(p),
+                _ => None,
+            });
+            if let Some(copy) = copy {
+                copy.through = true;
+            }
+        }
+        deferred.copies.push(Step::Fill(dst as usize, src, len, to));
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title
@@ -7885,16 +7973,14 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+        self.push_fill(dst, src, len, Some(card_steps::FillTo::Slot(slot.0, slot.1)));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        self.push_fill(dst, src, len, to);
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -8321,6 +8407,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.placed.gone();
         deferred.title_written();
         drop(deferred);
         self.changed_something();
@@ -8466,6 +8553,10 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    #[cfg(feature = "diagnostics")]
+                    if !free {
+                        batch.not_taken.left(p);
+                    }
                     if free {
                         batch.kept_checked();
                     }
@@ -8476,6 +8567,7 @@ impl HostList {
                     {
                         refreshes += 1;
                         refreshed += *len as u64;
+                        batch.not_taken.refreshed(shadow, *address, *len);
                     }
                     batch.add(shadow, *address, *len);
                     continue;
@@ -8859,6 +8951,9 @@ struct Batch {
     /// What copies at their place in the submission's lists put into title
     /// memory ([`place`]): the host copy, the title address, the bytes.
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
+    /// Those that title memory did not take.
+    #[cfg(feature = "diagnostics")]
+    not_taken: place::NotTaken,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
@@ -9190,6 +9285,8 @@ impl Batch {
         self.textures.clear();
         self.due.clear();
         self.placed.clear();
+        #[cfg(feature = "diagnostics")]
+        self.not_taken.clear();
         self.fills.clear();
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
@@ -10881,6 +10978,7 @@ impl Host {
         spaces: [u32; 2],
         frame: u64,
     ) -> Option<bool> {
+        aside::shown();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         // SAFETY: a live overlay resource.

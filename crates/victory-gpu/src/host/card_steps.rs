@@ -783,7 +783,7 @@ static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::Ato
 /// line says what keeps the card from taking the steps (a test keeps this
 /// list and the places that refuse in step). The last place of [`WHY`] is
 /// for a reason that is not listed.
-const REASONS: [&str; 20] = [
+const REASONS: [&str; 21] = [
     "a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)",
     "a fill of memory the card cannot be given the bytes of",
     "a step of ours runs",
@@ -804,6 +804,7 @@ const REASONS: [&str; 20] = [
     "another host copy of what it writes is read",
     "not all of what it writes is mapped",
     "no host list or buffer for it",
+    "a step left to the CPU reads what a copy at its place writes",
 ];
 
 /// Since the last frame-rate line: submissions refused, by [`REASONS`]' place
@@ -899,6 +900,14 @@ impl Host {
         let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
+        }
+        // What is left to the CPU reads what a copy at its place puts into
+        // title memory only when it lands.
+        if place::steps_wait() && does.iter().any(|d| matches!(d, Does::Placed { .. })) {
+            let here: std::collections::HashSet<(usize, usize)> = chosen.iter().map(|&(i, _)| steps[i]).collect();
+            if place::read_by_but(runs, written, |list, i| here.contains(&(std::ptr::from_ref(list) as usize, i))) {
+                return Err("a step left to the CPU reads what a copy at its place writes");
+            }
         }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {

@@ -431,6 +431,14 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 }
 
 #[cfg(windows)]
+impl SyncedHeaps {
+    /// Nothing to wait for (lists that read no title heap).
+    pub(crate) fn none() -> SyncedHeaps {
+        SyncedHeaps(None)
+    }
+}
+
+#[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
         let Some(mine) = self.0 else {
@@ -1318,6 +1326,51 @@ fn shape_census(shape: &Shape, count: usize) {
     }
 }
 
+/// What `shapes` differ in, for the log: how many are of buffers and of
+/// textures, shader and unordered views, and how many values each word takes
+/// (a word with many is what makes them many).
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+fn shapes_differ_in(shapes: &[Shape]) -> String {
+    let mut kinds = [0usize; 4];
+    for (unordered, resource, _) in shapes {
+        kinds[usize::from(*unordered) * 2 + usize::from(resource[0] != 1)] += 1;
+    }
+    let values = |of: &dyn Fn(&Shape) -> u32| shapes.iter().map(of).collect::<std::collections::BTreeSet<u32>>().len();
+    let resource: Vec<usize> = (0..14).map(|k| values(&|s: &Shape| s.1[k])).collect();
+    let view: Vec<usize> = (0..14).map(|k| values(&|s: &Shape| s.2[k])).collect();
+    format!(
+        "of {} looked at: shader views {} of buffers, {} of textures, unordered {} and {}; values each word takes: \
+         resource {resource:?}, view (without the address) {view:?}",
+        shapes.len(),
+        kinds[0],
+        kinds[1],
+        kinds[2],
+        kinds[3]
+    )
+}
+
+/// Says what the shapes differ in when there are twice as many as when it
+/// last did (from 1,024 on).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn say_shapes() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static NEXT: AtomicUsize = AtomicUsize::new(1024);
+    // (Copied out: the recording threads read the table meanwhile.)
+    let (n, shapes): (usize, Vec<Shape>) = {
+        let views = views_read();
+        let n = views.shapes.len();
+        if n < NEXT.load(Relaxed) {
+            return;
+        }
+        (n, views.shapes.iter().rev().step_by((n / 16_384).max(1)).copied().collect())
+    };
+    NEXT.store(n * 2, Relaxed);
+    tracing::info!(
+        "shapes of placed views: {n} (VICTORY_VIEW_FILLER=1: with what means nothing); {}",
+        shapes_differ_in(&shapes)
+    );
+}
+
 /// The record words that name the view of placed memory at `address` with
 /// shape number `shape`.
 fn placed_words(shape: u32, address: u64) -> [u32; 2] {
@@ -1876,11 +1929,18 @@ fn placed_fold() -> bool {
 
 fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")) {
+    let blank = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_VIEW_FILLER").is_none_or(|v| v != "1")
+    });
+    if !blank {
         return (resource, desc);
     }
     resource[1] = 0;
     resource[13] = 0;
+    // What follows the address (console image format, memory type, tuning
+    // words, unordered counter) is not read here and comes from stack memory.
+    desc[12..].fill(0);
     // The union's first word, and the words of the dimension's member
     // (unknown dimensions keep all of them).
     let (start, used) = if unordered {
@@ -1903,7 +1963,7 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
             3 => 5,
             4 => 4,
             5 => 6,
-            6 => 1,
+            6 => 0,
             7 => 2,
             8 => 3,
             9 => 3,
@@ -2530,6 +2590,28 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    #[test]
+    fn filler_in_tail_and_tex2dms_makes_no_extra_shapes_and_shapes_are_summed_up() {
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let resource = |g: u32| -> [u32; 14] { [3, g, 0, 0, 7877, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, g] };
+        let shader = |g: u32, level: u32| -> [u32; 16] { [98, 4, 0x1688, g, level, 5, 0, 0, g, g, 0x1000, 13, g, g, g, g] };
+        let unordered = |g: u32| -> [u32; 16] { [28, 4, 1, 0, g, g, g, g, g, g, 0x1000, 13, g, g, g, g] };
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1[4] == 7877).count();
+        for g in 1..200 {
+            create_placed_srv(null, &resource(g), &shader(g, 0), at);
+            create_placed_uav(null, &resource(g), &unordered(g), at);
+        }
+        assert_eq!(shapes(), 2);
+        let tex2dms = [98, 6, 0x1688, 0x11, 0x22, 0x33, 0, 0, 0, 0, 0x1000, 13, 0x44, 0x55, 0x66, 0x77];
+        create_placed_srv(null, &resource(1), &tex2dms, at);
+        assert_eq!(view(at), Some(View::Placed(false, resource(0), [98, 6, 0x1688, 0, 0, 0, 0, 0, 0, 0, 0x1000, 13, 0, 0, 0, 0])));
+        let summary_shapes: Vec<Shape> = (0..10).map(|n| (n % 2 == 1, [n % 5; 14], [n; 14])).collect();
+        let text = shapes_differ_in(&summary_shapes);
+        assert!(text.contains("resource [5, 5,") && text.contains("[10, 10,"), "{text}");
     }
 
     /// A released resource's views go stale; the same view of a new

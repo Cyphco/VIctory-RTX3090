@@ -47,8 +47,73 @@ pub(super) fn on() -> bool {
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, and fills taken out of a
+/// copy's source ([`Sources`]).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether a fill of upload memory behind a copy at its place in the same
+/// list, all of whose bytes that copy put, takes them from the copy's source
+/// (`VICTORY_PLACED_THROUGH`, on; `0`: from where the copy puts them, as
+/// before).
+fn through() -> bool {
+    crate::toggled!("VICTORY_PLACED_THROUGH")
+}
+
+fn meet(a: usize, n: usize, b: usize, m: usize) -> bool {
+    a < b + m && b < a + n
+}
+
+/// A list's copies at their place (destination, source, bytes; the oldest
+/// first) that nothing the list does in title memory since has touched.
+#[derive(Default)]
+pub(super) struct Sources(Vec<(usize, usize, usize)>);
+
+impl Sources {
+    /// The list writes title memory at `[at, at + len)`.
+    pub(super) fn written(&mut self, at: usize, len: usize) {
+        if !self.0.is_empty() {
+            self.0.retain(|&(dst, src, n)| !meet(dst, n, at, len) && !meet(src, n, at, len));
+        }
+    }
+
+    /// The list may write title memory anywhere.
+    pub(super) fn gone(&mut self) {
+        self.0.clear();
+    }
+
+    /// The list copies at its place.
+    fn copied(&mut self, dst: usize, src: usize, len: usize) {
+        self.written(dst, len);
+        let from = self.from(src, len).unwrap_or(src);
+        if !meet(dst, len, src, len) && !meet(dst, len, from, len) {
+            self.0.push((dst, from, len));
+        }
+    }
+
+    /// Where `[src, src + len)` was copied from, if one copy put all of it,
+    /// and that copy's destination.
+    fn put(&self, src: usize, len: usize) -> Option<(usize, usize)> {
+        let &(dst, from, n) = self.0.iter().rev().find(|&&(dst, _, n)| meet(dst, n, src, len))?;
+        (dst <= src && src + len <= dst + n).then(|| (from + (src - dst), dst))
+    }
+
+    /// Where `[src, src + len)` was copied from, if one copy put all of it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn from(&self, src: usize, len: usize) -> Option<usize> {
+        self.put(src, len).map(|(from, _)| from)
+    }
+
+    /// Where a fill of `[src, src + len)` takes its bytes instead of there,
+    /// and the destination of the copy it goes through.
+    pub(super) fn of(&self, src: usize, len: usize) -> Option<(usize, usize)> {
+        if self.0.is_empty() || len == 0 || !through() {
+            return None;
+        }
+        let put = self.put(src, len)?;
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        Some(put)
+    }
+}
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -59,6 +124,9 @@ pub(super) struct Placed {
     pub(super) shadow: std::sync::Arc<Shadow>,
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
+    /// A fill of the list behind it took its bytes from the source
+    /// ([`Sources::of`]).
+    pub(super) through: bool,
 }
 
 impl Placed {
@@ -109,20 +177,125 @@ pub(super) enum Waits {
     Yes,
 }
 
-/// Whether a step of `runs` reads one of `ranges` on the CPU.
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
-    join_ranges(&mut ranges, []);
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
-            Step::Texture(staging) => {
-                let (at, len) = staging.memory();
-                touches(&ranges, at, at + len)
+/// Whether a refresh of another host copy of a copy's destination, behind the
+/// copy, waits for the flights that keep it out of title memory, as a read on
+/// the CPU does (`VICTORY_PLACED_OTHERS=1`; off: it does not, as before).
+fn others_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_OTHERS"))
+}
+
+/// Diagnostics, since the start: refreshes behind a copy at its place that
+/// title memory did not take ([`others_wait`]), of another host copy over
+/// bytes the copy put.
+#[cfg(feature = "diagnostics")]
+static OTHERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The copies at their place of a submission that title memory has not taken:
+/// destination, bytes, host copy.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+pub(super) struct NotTaken(Vec<(usize, usize, usize)>);
+
+#[cfg(feature = "diagnostics")]
+impl NotTaken {
+    /// Title memory did not take `p`.
+    pub(super) fn left(&mut self, p: &Placed) {
+        self.0.push((p.dst, p.len, std::sync::Arc::as_ptr(&p.shadow) as usize));
+    }
+
+    /// `[at, at + len)` of `shadow` is brought up to date behind them.
+    pub(super) fn refreshed(&self, shadow: &std::sync::Arc<Shadow>, at: usize, len: usize) {
+        let own = std::sync::Arc::as_ptr(shadow) as usize;
+        let Some(&(dst, n, _)) = self.0.iter().find(|&&(dst, n, s)| s != own && meet(dst, n, at, len)) else {
+            return;
+        };
+        let count = OTHERS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 16 || count.is_power_of_two() {
+            let (start, bytes) = shadow.span();
+            tracing::warn!(
+                so_far = count,
+                copy = format_args!("{dst:#x}+{n:#x}"),
+                read = format_args!("{at:#x}+{len:#x}"),
+                of = format_args!("{start:#x}+{bytes:#x}"),
+                "a copy at its place in a list is read behind it through another host copy while flights keep it out of title memory: what stood there before is read (VICTORY_PLACED_OTHERS=1 waits)"
+            );
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Whether what is done on the card for a submission in front of its lists
+/// ([`card_steps`]) leaves the wait that its copies at their place are due
+/// ([`read_by`]) to the CPU's steps that remain (`VICTORY_PLACED_STEPS`, on;
+/// `0`: such a submission waits for nothing, as before).
+pub(super) fn steps_wait() -> bool {
+    crate::toggled!("VICTORY_PLACED_STEPS")
+}
+
+/// Whether a step of `runs` reads on the CPU (or through another host copy,
+/// with `VICTORY_PLACED_OTHERS=1` / fills going through a copy) what a copy at
+/// its place ahead of it waits for its readers ([`Waits::ForReaders`]) with.
+pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
+    read_by_but(runs, written, |_, _| false)
+}
+
+/// [`read_by`] without the steps `done` elsewhere (the list, the place in it).
+pub(super) fn read_by_but(runs: &[&HostList], written: &[(usize, usize)], done: impl Fn(&HostList, usize) -> bool) -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut put: Vec<(usize, usize, usize)> = Vec::new();
+    let others = others_wait();
+    let waits = |p: &Placed| matches!(p.waits(written), Waits::ForReaders);
+    if all {
+        for list in runs {
+            for step in &list.deferred().copies {
+                if let Step::Placed(p) = step
+                    && waits(p)
+                {
+                    join_ranges(&mut ranges, [(p.dst, p.dst + p.len)]);
+                    if others || p.through {
+                        put.push((p.dst, p.len, std::sync::Arc::as_ptr(&p.shadow) as usize));
+                    }
+                }
             }
-            &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
-            Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
-            _ => false,
+        }
+    }
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().enumerate().any(|(i, step)| {
+            if done(list, i) {
+                return false;
+            }
+            match step {
+                Step::Placed(p) => {
+                    let read = p.from.is_some() && touches(&ranges, p.src, p.src + p.len);
+                    let kept = waits(p);
+                    if !all && kept {
+                        join_ranges(&mut ranges, [(p.dst, p.dst + p.len)]);
+                        if others || p.through {
+                            put.push((p.dst, p.len, std::sync::Arc::as_ptr(&p.shadow) as usize));
+                        }
+                    }
+                    read
+                }
+                _ if ranges.is_empty() => false,
+                Step::Refresh(shadow, at, len) if !put.is_empty() => {
+                    let own = std::sync::Arc::as_ptr(shadow) as usize;
+                    put.iter().any(|&(dst, n, s)| s != own && meet(dst, n, *at, *len))
+                }
+                &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    touches(&ranges, at, at + len)
+                }
+                &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
+                Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
+                _ => false,
+            }
         })
     })
 }
@@ -255,7 +428,13 @@ impl HostList {
             len,
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
+            through: false,
         }));
+        if crate::shadow::peek(src as u64, len as u64).is_some_and(|s| s.in_place()) {
+            deferred.placed.written(dst, len);
+        } else {
+            deferred.placed.copied(dst, src, len);
+        }
         deferred.title_written();
         self.changed_something();
         true
@@ -294,6 +473,76 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn fills_and_copies(told: bool) -> (usize, usize) {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let (mut taken, mut wrong) = (0, 0);
+        for _ in 0..20000 {
+            let mut memory: Vec<u32> = (0..256).map(|i| i as u32).collect();
+            let mut sources = Sources::default();
+            for _ in 0..12 {
+                let n = 1 + next(24);
+                let (a, b) = (next(256 - n), next(256 - n));
+                match next(4) {
+                    0 | 1 if !meet(a, n, b, n) => {
+                        memory.copy_within(b..b + n, a);
+                        sources.copied(a, b, n);
+                    }
+                    2 => {
+                        (a..a + n).for_each(|k| memory[k] = 1000 + next(1000) as u32);
+                        if told {
+                            sources.written(a, n);
+                        }
+                    }
+                    _ => {
+                        if let Some(from) = sources.from(a, n) {
+                            taken += 1;
+                            wrong += usize::from(memory[from..from + n] != memory[a..a + n]);
+                        }
+                    }
+                }
+            }
+        }
+        (taken, wrong)
+    }
+
+    #[test]
+    fn a_fill_out_of_a_copys_source_has_the_copys_bytes() {
+        let (taken, wrong) = fills_and_copies(true);
+        assert!(taken > 300, "{taken}");
+        assert_eq!(wrong, 0);
+        assert!(fills_and_copies(false).1 > 10);
+    }
+
+    #[test]
+    fn only_a_fill_of_one_copys_bytes_goes_through_it() {
+        let mut s = Sources::default();
+        assert_eq!(s.from(0x1000, 0x10), None);
+        s.copied(0x1000, 0x8000, 0x100);
+        assert_eq!(s.from(0x1000, 0x100), Some(0x8000));
+        assert_eq!(s.from(0x1010, 0x20), Some(0x8010));
+        assert_eq!(s.from(0x10f0, 0x20), None, "half of it");
+        assert_eq!(s.from(0x0ff0, 0x20), None);
+        s.copied(0x1100, 0x9000, 0x100);
+        assert_eq!(s.from(0x10f0, 0x20), None);
+        s.copied(0x2000, 0x1020, 0x10);
+        assert_eq!(s.from(0x2000, 0x10), Some(0x8020));
+        s.written(0x8020, 4);
+        assert_eq!((s.from(0x1000, 0x10), s.from(0x2000, 0x10)), (None, None));
+        assert_eq!(s.from(0x1100, 0x10), Some(0x9000));
+        s.gone();
+        assert_eq!(s.from(0x1100, 0x10), None);
+        s.copied(0x3000, 0x3080, 0x100);
+        assert_eq!(s.from(0x3000, 0x10), None);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

@@ -1053,6 +1053,7 @@ mod tests {
             let mut expected: Vec<(usize, Vec<u8>, String)> = Vec::new();
             let mut told = String::new();
             for submission in 0..1 + next(5) {
+                let mut shaders = [vec![false; ALL], vec![false; ALL], vec![false; ALL]];
                 for _ in 0..next(6) {
                     let (b, at) = (next(3), next(OWN / 64) * 64);
                     let value = next(255) as u8 + 1;
@@ -1068,9 +1069,28 @@ mod tests {
                 if next(3) == 0 {
                     slow.record(&list, 4 + next(12));
                 }
+                let mut last: Option<(usize, usize, usize)> = None;
                 for op in 0..1 + next(10) {
                     let word = |next: &mut dyn FnMut(usize) -> usize| OWN + next((ALL - OWN - 256) / 4) * 4;
-                    match next(5) {
+                    match next(7) {
+                        5 | 6 => {
+                            let (b, n) = (next(2), 4 * (1 + next(32)));
+                            let (b, at) = match last {
+                                Some((d, to, m)) if next(2) == 0 => (d, to + next(m.saturating_sub(n) / 4 + 1) * 4),
+                                _ => (b, word(&mut next)),
+                            };
+                            if shaders[b][at..at + n].contains(&true) {
+                                continue;
+                            }
+                            let place = expected.len() * 256;
+                            let (buffer, from, data) = list.scratch_at(n as u64).unwrap();
+                            list.defer_fill(data, (made[b].0 + at) as *const u8, n);
+                            // SAFETY: an open list; live buffers.
+                            unsafe { list.list.CopyBufferRegion(&out, place as u64, &buffer, from, n as u64) };
+                            let mut want = model[b][at..at + n].to_vec();
+                            want.truncate(n);
+                            expected.push((place, want, format!("s{submission} op{op}: fill of {b}+{at:#x} {n:#x}")));
+                        }
                         0 | 1 => {
                             let (d, s) = (next(2), next(3));
                             let n = 4 * (1 + next(64));
@@ -1082,6 +1102,9 @@ mod tests {
                             assert!(list.place_copy(made[d].0 + to, made[s].0 + from, n), "done in the list");
                             let bytes = model[s][from..from + n].to_vec();
                             model[d][to..to + n].copy_from_slice(&bytes);
+                            let of_shaders = shaders[s][from..from + n].to_vec();
+                            shaders[d][to..to + n].copy_from_slice(&of_shaders);
+                            last = Some((d, to, n));
                             told += &format!("\n  s{submission} op{op}: copy {d}+{to:#x} <- {s}+{from:#x} {n:#x}");
                         }
                         2 => {
@@ -1092,6 +1115,7 @@ mod tests {
                             shadow.gpu_writes(&list, (*start + at) as u64, n as u64);
                             write(host, &list, shadow, at, &vec![value; n]);
                             model[b][at..at + n].fill(value);
+                            shaders[b][at..at + n].fill(true);
                             told += &format!("\n  s{submission} op{op}: shader {b}+{at:#x} {n:#x} = {value:#x}");
                         }
                         _ => {
@@ -1144,6 +1168,161 @@ mod tests {
             "copies at their place, bytes, out of host copies, into textures: {:?}",
             super::place::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2 VICTORY_PLACED_ORDER=1 and a process of its own"]
+    fn a_fill_behind_a_copy_of_its_list_waits_for_no_flight() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9600, true, LEN);
+        let slow = Slow::new(host);
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        const D: usize = 0x10000;
+        let (mut in_the_air, mut waits, mut lists) = (0, 0, Vec::new());
+        let reads = || super::super::LATE_STATS[16].load(Ordering::Relaxed);
+        for round in 0..8u8 {
+            title[0..256].fill(2 * round + 1);
+            title[256..512].fill(2 * round + 2);
+            let ahead = host.new_list().unwrap();
+            slow.record(&ahead, 40);
+            assert!(ahead.place_copy(start + D, start, 256));
+            ahead.close();
+            let sent = host.execute_own(&ahead);
+            let before = reads();
+            let list = host.new_list().unwrap();
+            assert!(list.place_copy(start + D, start + 256, 256));
+            let (at, n) = if round % 2 == 0 { (0, 256) } else { (64, 128) };
+            assert!(list.place_copy(start + D + 256, start, 64));
+            let (buffer, data) = list.upload(host, 256).unwrap();
+            list.defer_fill_buffer(&buffer, data, (start + D + at) as *const u8, n);
+            list.close();
+            host.execute_own(&list);
+            waits += reads() - before;
+            in_the_air += usize::from(super::super::submissions().1 < sent);
+            settle_now(WHY_SYNC);
+            // SAFETY: the list's upload memory, filled.
+            let got = unsafe { std::slice::from_raw_parts(data, n) };
+            assert!(got.iter().all(|&b| b == 2 * round + 2), "round {round}: {got:?}");
+            assert!(title[D..D + 256].iter().all(|&b| b == 2 * round + 2), "round {round}: in title memory");
+            lists.extend([ahead, list]);
+        }
+        let on = std::env::var_os("VICTORY_PLACED_THROUGH").is_none_or(|v| v != "0");
+        eprintln!("submitted with the flight before still in the air: {in_the_air} of 8; waits for reads: {waits}");
+        assert_eq!(waits, if on { 0 } else { 8 });
+        assert!(if on { in_the_air > 2 } else { in_the_air == 0 }, "{in_the_air} of 8");
+    }
+
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn a_copy_read_behind_it_through_another_host_copy() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9700, true, LEN);
+        let slow = Slow::new(host);
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        const D: usize = 0x10000;
+        let own = crate::shadow::exact((start + D + 4) as u64, 64).expect("a copy of the view's own bytes");
+        let (mut old, mut new, mut lists) = (0, 0, Vec::new());
+        for round in 0..8u8 {
+            title[0..256].fill(2 * round + 1);
+            title[256..512].fill(2 * round + 2);
+            let ahead = host.new_list().unwrap();
+            if round % 2 == 0 {
+                slow.record(&ahead, 40);
+            }
+            assert!(ahead.place_copy(start + D, start, 256));
+            ahead.close();
+            host.execute_own(&ahead);
+            if round % 2 == 1 {
+                settle_now(WHY_SYNC);
+            }
+            let list = host.new_list().unwrap();
+            assert!(list.place_copy(start + D, start + 256, 256));
+            let filled = round % 4 == 2;
+            if filled {
+                let (buffer, data) = list.upload(host, 256).unwrap();
+                list.defer_fill_buffer(&buffer, data, (start + D) as *const u8, 256);
+            }
+            own.refresh(&list, (start + D + 4) as u64, 64);
+            // SAFETY: an open list; live buffers.
+            unsafe { list.list.CopyBufferRegion(&out, u64::from(round) * 64, &own.buffer, 0, 64) };
+            list.close();
+            host.execute_own(&list);
+            settle_now(WHY_SYNC);
+            // SAFETY: the mapping; the copies into it have run.
+            let got = unsafe { std::slice::from_raw_parts(out_data.add(usize::from(round) * 64), 64) };
+            let value = got[0];
+            assert!(got.iter().all(|&b| b == value));
+            if round % 2 == 1 {
+                assert_eq!(value, 2 * round + 2, "nothing in the air: what the copy put");
+            } else if filled {
+                assert_eq!(value, 2 * round + 2, "behind a fill of it: what the copy put");
+                new += 1;
+            } else if value == 2 * round + 2 {
+                new += 1;
+            } else {
+                old += 1;
+            }
+            lists.extend([ahead, list]);
+        }
+        eprintln!("read through the other host copy: what the copy put {new}, what stood there before {old}");
+        let wait = std::env::var_os("VICTORY_PLACED_OTHERS").is_some_and(|v| v == "1");
+        assert_eq!((new, old), if wait { (4, 0) } else { (2, 2) });
+    }
+
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2 VICTORY_PLACED_ORDER=1 and a process of its own"]
+    fn a_fill_behind_a_copy_beside_fills_on_the_card() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9730, true, LEN);
+        let slow = Slow::new(host);
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        const S: usize = 0x4000;
+        const D: usize = 0x10000;
+        let (mut wrong, mut lists) = (0, Vec::new());
+        for round in 0..8u8 {
+            let ahead = host.new_list().unwrap();
+            slow.record(&ahead, 40);
+            shadow.gpu_writes(&ahead, (start + S) as u64, 512);
+            write(host, &ahead, &shadow, S, &[round + 1; 512]);
+            ahead.close();
+            host.execute_own(&ahead);
+            let list = host.new_list().unwrap();
+            let (other, other_data) = list.upload(host, 256).unwrap();
+            list.defer_fill_buffer(&other, other_data, (start + S + 256) as *const u8, 256);
+            assert!(list.place_copy(start + D, start + S, 256));
+            let (_buffer, data) = list.upload(host, 512).unwrap();
+            list.defer_fill(data, (start + D - 64) as *const u8, 320);
+            list.close();
+            host.execute_own(&list);
+            settle_now(WHY_SYNC);
+            assert!(title[D..D + 256].iter().all(|&b| b == round + 1), "round {round}: in title memory");
+            // SAFETY: the list's upload memory, filled.
+            let got = unsafe { std::slice::from_raw_parts(data.add(64), 256) };
+            wrong += usize::from(!got.iter().all(|&b| b == round + 1));
+            lists.extend([ahead, list]);
+        }
+        let on = std::env::var_os("VICTORY_PLACED_STEPS").is_none_or(|v| v != "0");
+        eprintln!("the fill on the CPU had what stood there before the copy {wrong} times of 8");
+        assert_eq!(wrong, if on { 0 } else { 8 });
     }
 
     /// Two buffers with two sides.

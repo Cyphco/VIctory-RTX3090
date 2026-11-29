@@ -1430,6 +1430,11 @@ impl TextureQueue {
         (w.write == write).then_some((p, w))
     }
 
+    /// The write as which slot `index` is here, if it is due by `frame`.
+    fn due_by(&self, index: u32, frame: u64) -> Option<u64> {
+        self.get(index).filter(|w| w.due <= frame).map(|w| w.write)
+    }
+
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
@@ -1525,7 +1530,6 @@ impl TextureQueue {
         self.get(index).map_or(0, |w| w.mapped)
     }
 
-    #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 6] {
         let mut c = [self.meta.len() as u64, 0, 0, 0, 0, 0];
         for (pos, m) in self.meta.iter().enumerate() {
@@ -2426,6 +2430,14 @@ impl HostHeap {
         let (due, census) = self.queue(super::queue_site::DUE).due_and_census(frame);
         let (order, known) = if max == 0 { (Vec::new(), Vec::new()) } else { due.ordered(max) };
         (order, known, census)
+    }
+
+    /// Of `slots`, those in the queue that are due by `frame`, each with its
+    /// write number, and the queue's census.
+    pub(crate) fn texture_slots_due_of(&self, slots: &[u32], frame: u64) -> (Vec<(u32, u64)>, [u64; 6]) {
+        let q = self.queue(super::queue_site::DUE);
+        let due = slots.iter().filter_map(|&index| Some((index, q.due_by(index, frame)?))).collect();
+        (due, q.census(frame))
     }
 
     /// The write of the entry the queue holds for title slot `index`, by its
@@ -6900,7 +6912,10 @@ mod tests {
         assert_ne!(marks.get(1), Some(w1b));
         // Looks, uploads in part and looks again keep entry and mark.
         let w2 = write(&q, 2);
+        assert_eq!((q.due_by(2, 0), q.due_by(400, 9)), (Some(w2), None));
         q.later(2, w2, 4, 4);
+        assert_eq!(q.due_by(2, 0), None);
+        assert_eq!(q.due_by(2, 5), Some(w2));
         q.partly(2, w2, 6, 4096);
         q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6);
         q.hold(2, w2, 9);
